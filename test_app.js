@@ -736,4 +736,35 @@ t('applyScenario switches state, keeps heatmap history, rejects unknown', () => 
     ['Sam', 'Jo', 'Priya']);
 });
 
+
+t('adversarial trial: 50 students vs 10 bots, fairness holds', () => {
+  const before = JSON.stringify(app.getState().waitlist);
+  const R = app.runFairnessTrial();
+  assert.strictEqual(R.students, 50);
+  assert.strictEqual(R.bots, 10);
+  assert.ok(R.botAttempts >= 30, 'bots actually attacked: ' + R.botAttempts);
+  assert.strictEqual(R.botCutSuccess, 0);
+  assert.strictEqual(R.botBlocked, R.botAttempts);
+  assert.strictEqual(R.honestBlocked, 0); // zero false positives
+  assert.strictEqual(R.falsePositiveRate, 0);
+  assert.strictEqual(R.fifoViolations, 0);
+  assert.ok(R.noShows >= 4 && R.batchCancelled >= 5);
+  assert.ok(R.served >= 35);
+  assert.strictEqual(R.finalWaitlist, 0); // queue drained on its own
+  assert.ok(R.recoveredAtMin !== null && R.recoveredAtMin < 120);
+  assert.ok(R.events.length > 100); // full audit trail captured
+  assert.strictEqual(JSON.stringify(app.getState().waitlist), before); // restored
+});
+
+t('adversarial trial is deterministic and report renders', () => {
+  const a = app.runFairnessTrial(), b = app.runFairnessTrial();
+  assert.strictEqual(a.botAttempts, b.botAttempts);
+  assert.strictEqual(a.served, b.served);
+  assert.strictEqual(a.avgWaitMin, b.avgWaitMin);
+  const html = app.trialReportHTML(a);
+  assert.ok(html.includes('Adversarial trial'));
+  assert.ok(html.includes('Cuts that succeeded'));
+  assert.ok(html.includes('false positives'));
+});
+
 console.log(`\n${passed} tests passed`);

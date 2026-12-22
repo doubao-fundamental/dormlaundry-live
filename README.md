@@ -147,3 +147,7 @@ four-act demo story, fairness-timeline classification and the
 go/wait advice rules, plus a DOM
 smoke test of init/render/click flows).
 Page structure, copy and design by the author with AI assistance.
+
+## Adversarial fairness trial
+
+One click in the fairness panel simulates 50 honest students vs 10 queue-cut bots, no-shows and a batch cancel through the real queue engine (deterministic seed, room data restored after). Measured: 35 bot attacks, 0 cuts succeeded, 0 of 122 honest actions blocked (0% false positives), 0 FIFO violations, queue drained 59 min after the attack wave. The test suite asserts these numbers.

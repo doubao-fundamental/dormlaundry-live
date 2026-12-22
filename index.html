@@ -162,6 +162,10 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
   <h3 style="margin:16px 0 6px;font-size:15px">Fairness timeline — the story so far</h3>
   <p class="muted" style="margin-bottom:8px;line-height:1.55">Oldest first: who joined, who tried to cut and was blocked, who got assigned after waiting how long — and who is still waiting right now.</p>
   <ul id="fairnessTimeline"></ul>
+  <h3 style="margin:16px 0 6px;font-size:15px">Adversarial fairness trial — proof, not a slogan</h3>
+  <p class="muted" style="margin-bottom:8px;line-height:1.55">One click simulates 50 honest students against 10 queue-cut bots (stealing reservations, reserving past the queue, releasing other people's machines, spoofing queued names), plus no-shows and a batch cancel — minute by minute through the real queue engine, then restores your room.</p>
+  <button id="trialBtn" class="ghost">⚔️ Run the adversarial trial</button>
+  <div id="trialResult" hidden style="margin-top:12px"></div>
 </section>
 
 <section class="panel">
