@@ -66,6 +66,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;margin-top:24px;line-
 #fairnessTimeline li.tl-blocked{border-left-color:var(--red)}
 #fairnessTimeline li.tl-assigned{border-left-color:var(--green)}
 #fairnessTimeline li.tl-waiting{border-left-color:var(--amber)}
+#fairnessTimeline li.tl-debt{border-left-color:#c084fc}
 button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 #roomStatus{font-size:16px;font-weight:600;text-align:center;margin-top:14px;line-height:1.5}
 #storyBtn{font-size:16px;padding:13px 22px;margin-top:14px;border-radius:999px}
@@ -147,7 +148,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
   <h2>Waitlist — the fair queue</h2>
   <p class="muted" style="margin-bottom:10px;line-height:1.55">First-come, first-served <b>per machine type</b>: a freed dryer goes to the
   first person who needs a dryer, and nobody waiting for a washer loses their place to a machine they cannot use.
-  Reservations expire after 10 minutes, finished loads nag their owner to pick up, and unclaimed clothes
+  Anyone owed fairness debt (see the ledger below) joins with a bounded, publicly explained priority credit. Reservations expire after 10 minutes, finished loads nag their owner to pick up, and unclaimed clothes
   auto-release after 15 minutes — so the queue always keeps moving. Auto-release only frees the slot in this system; follow your hall's policy before ever moving someone else's clothes.</p>
   <ul id="waitlist"></ul>
 </section>
@@ -162,6 +163,17 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
   <h3 style="margin:16px 0 6px;font-size:15px">Fairness timeline — the story so far</h3>
   <p class="muted" style="margin-bottom:8px;line-height:1.55">Oldest first: who joined, who tried to cut and was blocked, who got assigned after waiting how long — and who is still waiting right now.</p>
   <ul id="fairnessTimeline"></ul>
+  <h3 style="margin:16px 0 6px;font-size:15px">⚖️ Fairness Debt Ledger — who is owed priority?</h3>
+  <p class="muted" style="margin-bottom:8px;line-height:1.55">FIFO is fair within one queue, but not across a week. The ledger remembers each person's minutes waited, loads completed and recent use over the last 7 days.
+  Debt = waited − 10 per completed load. Debt of 15+ earns a <b>bounded</b> priority credit on the next join (max +15 min of virtual queue time) — enough to pass people who just arrived, never someone already waiting longer, and never a reservation holder. Every boost is explained in the timeline above.</p>
+  <ul id="fairnessLedger"></ul>
+  <h3 style="margin:16px 0 6px;font-size:15px">📄 Dispute replay — take the evidence to your RA</h3>
+  <p class="muted" style="margin-bottom:8px;line-height:1.55">One click builds a Markdown incident report from this page: audit timeline with timestamps, the debt ledger, every blocked queue-cut, and the current queue.
+  Generated locally, nothing uploaded — it only contains names/rooms typed on this page, so check it before sharing (initials are enough).</p>
+  <div class="row">
+    <button id="exportBtn" class="ghost">📄 Export dispute report (.md)</button>
+    <button id="copyReportBtn" class="ghost">📋 Copy report</button>
+  </div>
   <h3 style="margin:16px 0 6px;font-size:15px">Adversarial fairness trial — proof, not a slogan</h3>
   <p class="muted" style="margin-bottom:8px;line-height:1.55">One click simulates 50 honest students against 10 queue-cut bots (stealing reservations, reserving past the queue, releasing other people's machines, spoofing queued names), plus no-shows and a batch cancel — minute by minute through the real queue engine, then restores your room.</p>
   <button id="trialBtn" class="ghost">⚔️ Run the adversarial trial</button>

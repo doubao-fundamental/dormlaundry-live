@@ -14,8 +14,9 @@ function queueWhy(waitlist,i){
   const mine=waitlist[i].need;
   const ahead=waitlist.slice(0,i).filter(e=>mine==='either'||e.need===mine||e.need==='either').length;
   const noun=mine==='either'?'either machine':'a '+mine;
-  if(!ahead)return `Next in line for ${noun}`;
-  return `${ord(ahead+1)} for ${noun} — ${ahead} ${ahead===1?'person':'people'} ahead of you${mine==='either'?'':` for ${mine}s`}, first-come first-served`;
+  const boost=waitlist[i].boostMin?` · ⚖️ includes +${waitlist[i].boostMin} min fairness-debt credit`:'';
+  if(!ahead)return `Next in line for ${noun}${boost}`;
+  return `${ord(ahead+1)} for ${noun} — ${ahead} ${ahead===1?'person':'people'} ahead of you${mine==='either'?'':` for ${mine}s`}, first-come first-served${boost}`;
 }
 function etaText(eta){
   if(eta===null||eta===undefined)return 'no matching machine working';
@@ -65,8 +66,9 @@ function fairnessVerdict(stats){
    how long), then everyone still waiting with their live wait so far.
    Drafted with DeepSeek (MegaSeek), reviewed and adapted. */
 const TIMELINE_ICONS={blocked:'⛔',assigned:'🎉',joined:'🧺',pickup:'✅',expired:'⌛',
-  'auto-release':'🧦',buddy:'🤝',finished:'🔔',started:'▶️',left:'👋',broken:'🔧',waiting:'⏳',other:'•'};
+  'auto-release':'🧦',buddy:'🤝',finished:'🔔',started:'▶️',left:'👋',broken:'🔧',waiting:'⏳',debt:'⚖️',other:'•'};
 function timelineKind(msg){
+  if(/priority boosted|fairness debt/i.test(msg))return 'debt';
   if(/blocked/.test(msg))return 'blocked';
   if(/auto-assigned/.test(msg))return 'assigned';
   if(/unclaimed|lost & found/.test(msg))return 'auto-release';
@@ -80,9 +82,9 @@ function timelineKind(msg){
   if(/started|reserved/.test(msg))return 'started';
   return 'other';
 }
-function fairnessTimeline(log,waitlist,nowMs){
-  const events=(Array.isArray(log)?log:[]).filter(l=>l&&typeof l.msg==='string')
-    .slice(-12).map(l=>{
+function fairnessTimeline(log,waitlist,nowMs,limit){
+  const all=(Array.isArray(log)?log:[]).filter(l=>l&&typeof l.msg==='string');
+  const events=(limit===Infinity?all:all.slice(-(limit||12))).map(l=>{
       const kind=timelineKind(l.msg);
       const m=kind==='assigned'?/waited (\d+) min/.exec(l.msg):null;
       return{t:l.t,kind,icon:TIMELINE_ICONS[kind],text:l.msg,waitMin:m?+m[1]:null};
@@ -95,6 +97,116 @@ function fairnessTimeline(log,waitlist,nowMs){
   });
   return events;
 }
+
+/* ---------- Fairness Debt Ledger: cumulative fairness, bounded boost ---------- */
+// FIFO alone is fair within one queue, but not across a week: the student
+// whose machine broke after a 40-minute wait, or who keeps losing the 8 PM
+// rush, starts every new queue from zero. The ledger remembers, per person
+// (last 7 days only): minutes waited, loads completed, no-shows and recent
+// use. Fairness debt = waited minutes - 10 per completed load / no-show
+// slot consumed, floored at 0. Debt >= 15 earns a priority credit on the
+// NEXT join: credit = min(15, floor(debt/2)) minutes of virtual queue
+// time. Joining inserts you as if you had arrived that many minutes
+// earlier -- so a boosted student can pass people who just arrived, but
+// never someone who has already been waiting longer than the credit, and
+// never a reservation holder or a machine the queue is claimed for
+// (reserve/start guards are unchanged). The reason is written into the
+// public audit timeline, one slot per person still applies, and debt is
+// only ever earned from recorded waits, never self-claimed.
+const WEEK_MS=7*24*60*MIN, DEBT_THRESHOLD=15, DEBT_CREDIT_CAP=15, LOAD_CREDIT_MIN=10;
+function emptyLedgerEntry(name){return{name:cleanName(name),waits:[],completions:[],noShows:[],uses:[],lastUsedAt:null};}
+function ensureLedger(s){
+  if(!s.ledger||typeof s.ledger!=='object'||Array.isArray(s.ledger))s.ledger={};
+  return s.ledger;
+}
+function ledgerEntryFor(s,name,create){
+  const key=normName(name);if(!key)return null;
+  const led=ensureLedger(s);
+  if(!led[key]&&create){
+    // Bound the book: at most 100 people, oldest last-use evicted first.
+    const keys=Object.keys(led);
+    if(keys.length>=100){
+      keys.sort((a,b)=>((led[a].lastUsedAt||0)-(led[b].lastUsedAt||0)));
+      delete led[keys[0]];
+    }
+    led[key]=emptyLedgerEntry(name);
+  }
+  if(led[key])led[key].name=cleanName(name)||led[key].name;
+  return led[key]||null;
+}
+function pruneLedgerEntry(e,at){
+  const cut=at-WEEK_MS;
+  e.waits=(e.waits||[]).filter(w=>w&&w.t>=cut).slice(-50);
+  for(const k of['completions','noShows','uses'])
+    e[k]=(e[k]||[]).filter(t=>Number.isFinite(t)&&t>=cut).slice(-50);
+  return e;
+}
+function recordWait(name,min,at){
+  min=Math.max(0,Math.round(min||0));if(!cleanName(name)||!min)return;
+  const e=ledgerEntryFor(state,name,true);if(!e)return;
+  e.waits.push({t:at===undefined?now():at,min});pruneLedgerEntry(e,at===undefined?now():at);
+}
+function recordLedgerEvent(name,kind,at){
+  if(!cleanName(name))return;
+  const e=ledgerEntryFor(state,name,true);if(!e)return;
+  const t=at===undefined?now():at;
+  e[kind].push(t);
+  if(kind==='uses'||kind==='completions')e.lastUsedAt=Math.max(e.lastUsedAt||0,t);
+  pruneLedgerEntry(e,t);
+}
+const recordCompletion=(name,at)=>recordLedgerEvent(name,'completions',at);
+const recordNoShow=(name,at)=>recordLedgerEvent(name,'noShows',at);
+const recordUse=(name,at)=>recordLedgerEvent(name,'uses',at);
+function ledgerRow(name,entry,nowMs,queuedInfo){
+  const cut=nowMs-WEEK_MS;
+  const waits=(entry&&Array.isArray(entry.waits)?entry.waits:[]).filter(w=>w&&w.t>=cut);
+  const pastWaitMin=waits.reduce((a,w)=>a+Math.max(0,w.min||0),0);
+  const currentWaitMin=queuedInfo?queuedInfo.currentWaitMin:0;
+  const waitedMin=pastWaitMin+currentWaitMin;
+  const completed=(entry&&Array.isArray(entry.completions)?entry.completions:[]).filter(t=>t>=cut).length;
+  const noShows=(entry&&Array.isArray(entry.noShows)?entry.noShows:[]).filter(t=>t>=cut).length;
+  const recentUses=(entry&&Array.isArray(entry.uses)?entry.uses:[]).filter(t=>t>=cut).length;
+  const lastUsedAt=entry&&Number.isFinite(entry.lastUsedAt)?entry.lastUsedAt:null;
+  const debt=Math.max(0,waitedMin-LOAD_CREDIT_MIN*(completed+noShows));
+  const creditMin=debt<DEBT_THRESHOLD?0:Math.min(DEBT_CREDIT_CAP,Math.floor(debt/2));
+  const boostMin=queuedInfo?queuedInfo.boostMin||0:0;
+  let reason;
+  if(boostMin>0)reason=`${name} waited ${waitedMin} min this week — fairness debt ${debt}, priority boosted +${boostMin} min (already applied to this queue place)`;
+  else if(creditMin>0&&queuedInfo)reason=`${name} waited ${waitedMin} min this week — fairness debt ${debt}; a +${creditMin} min credit is banked for their next join after this queue`;
+  else if(creditMin>0)reason=`${name} waited ${waitedMin} min this week, completed ${completed} load${completed===1?'':'s'} — fairness debt ${debt}, priority boosted +${creditMin} min on next join`;
+  else if(debt>0)reason=`${name} waited ${waitedMin} min this week — fairness debt ${debt} (boost starts at ${DEBT_THRESHOLD})`;
+  else if(waitedMin||completed||noShows)reason=`No fairness debt — ${waitedMin} min waited, ${completed} completed, ${noShows} no-show${noShows===1?'':'s'} this week`;
+  else reason='No waits recorded yet this week';
+  return{name,waitedMin,pastWaitMin,currentWaitMin,waitCount:waits.length,
+    completed,noShows,recentUses,lastUsedAt,debt,creditMin,boostMin,
+    queued:!!queuedInfo,queuePos:queuedInfo?queuedInfo.queuePos:null,reason};
+}
+/* Every person the ledger knows about, plus everyone currently queued
+   (their live wait counts toward the debt they are building right now),
+   highest debt first. Empty array = friendly empty state in the UI. */
+function fairnessLedger(s,nowMs){
+  s=s||state;nowMs=nowMs===undefined?now():nowMs;
+  const led=(s.ledger&&typeof s.ledger==='object')?s.ledger:{};
+  const queued=new Map();
+  (Array.isArray(s.waitlist)?s.waitlist:[]).forEach((w,i)=>{
+    queued.set(normName(w.name),{queuePos:i+1,boostMin:w.boostMin||0,
+      currentWaitMin:Math.max(0,Math.floor((nowMs-(w.joinedAt||nowMs))/MIN))});
+  });
+  const names=new Map();
+  for(const k in led)if(led[k]&&cleanName(led[k].name))names.set(k,led[k].name);
+  for(const w of(s.waitlist||[]))names.set(normName(w.name),w.name);
+  return[...names.entries()].map(([k,name])=>ledgerRow(name,led[k],nowMs,queued.get(k)))
+    .sort((a,b)=>b.debt-a.debt||b.waitedMin-a.waitedMin||a.name.localeCompare(b.name));
+}
+/* Debt from recorded history only (not a current queue wait): this is
+   what a fresh join is credited for. */
+function debtFor(name,s,nowMs){
+  s=s||state;nowMs=nowMs===undefined?now():nowMs;
+  const led=(s.ledger&&typeof s.ledger==='object')?s.ledger:{};
+  return ledgerRow(cleanName(name),led[normName(name)],nowMs,null);
+}
+const priorityCredit=(name,s,nowMs)=>debtFor(name,s,nowMs).creditMin;
+
 /* Browser notifications: opt-in, no-op when unsupported/denied, and only
    about the person named on this device — an alert for a stranger's load
    is how laundry apps train users to ignore them. */
@@ -117,7 +229,13 @@ function duplicateInQueue(waitlist,name){
 function seed(){
   const D=Date.now();
   const mk=(id,type,status,o={})=>({id,type,status,endsAt:null,doneAt:null,user:'',room:'',...o});
-  return{offset:0,loads:2,history:{},stats:defaultStats(),log:[
+  return{offset:0,loads:2,history:{},stats:defaultStats(),
+    ledger:{
+      zoe:{name:'Zoe',waits:[{t:D-2*24*60*MIN,min:42}],completions:[D-2*24*60*MIN+50*MIN],noShows:[],uses:[D-9*MIN],lastUsedAt:D-9*MIN},
+      sam:{name:'Sam',waits:[{t:D-24*60*MIN,min:18}],completions:[D-24*60*MIN+40*MIN],noShows:[],uses:[D-24*60*MIN+20*MIN],lastUsedAt:D-24*60*MIN+20*MIN},
+      jo:{name:'Jo',waits:[{t:D-24*60*MIN,min:12}],completions:[D-24*60*MIN+40*MIN],noShows:[],uses:[D-24*60*MIN+15*MIN],lastUsedAt:D-24*60*MIN+15*MIN},
+      priya:{name:'Priya',waits:[{t:D-3*24*60*MIN,min:9}],completions:[],noShows:[],uses:[],lastUsedAt:null}
+    },log:[
       {t:D-9*MIN,msg:'Zoe started D3'},
       {t:D-3*MIN,msg:'Sam joined the waitlist (washer)'},
       {t:D-2*MIN,msg:'Jo joined the waitlist (dryer)'}
@@ -193,6 +311,7 @@ function applyScenario(id){
   const s=scenarioState(id);
   if(!s)return false;
   s.history=state.history||{};s.loads=state.loads||0; // keep heatmap history
+  if(state.ledger&&Object.keys(state.ledger).length)s.ledger=state.ledger; // and the debt ledger
   state=migrate(s);currentScenario=id;heatCache='';
   save();render();
   const sc=SCENARIOS.find(x=>x.id===id);
@@ -220,7 +339,21 @@ function migrate(s){
       need:NEEDS.includes(w.need)?w.need:'either',
       joinedAt:Number.isFinite(w.joinedAt)?w.joinedAt:Date.now(),
       cycle:clampCycle(w.cycle),
+      ...(Number.isFinite(w.boostMin)&&w.boostMin>0?{boostMin:Math.min(15,Math.floor(w.boostMin))}:{}),
       ...(cleanName(w.buddyWith)?{buddyWith:cleanName(w.buddyWith)}:{})}));
+  const rawLedger=(s.ledger&&typeof s.ledger==='object'&&!Array.isArray(s.ledger))?s.ledger:{};
+  s.ledger={};
+  {
+    for(const e of Object.values(rawLedger).slice(0,100)){
+      if(!e||typeof e!=='object'||!cleanName(e.name))continue;
+      const ts=a=>(Array.isArray(a)?a:[]).filter(Number.isFinite).slice(-50);
+      s.ledger[normName(e.name)]={name:cleanName(e.name),
+        waits:(Array.isArray(e.waits)?e.waits:[]).filter(w=>w&&Number.isFinite(w.t)&&Number.isFinite(w.min))
+          .map(w=>({t:w.t,min:Math.min(10080,Math.max(0,Math.round(w.min)))})).slice(-50),
+        completions:ts(e.completions),noShows:ts(e.noShows),uses:ts(e.uses),
+        lastUsedAt:Number.isFinite(e.lastUsedAt)?e.lastUsedAt:null};
+    }
+  }
   const raw=Array.isArray(s.machines)&&s.machines.length?s.machines:seed().machines;
   s.machines=raw.filter(m=>m&&m.id).map(m=>{
     const out={doneAt:null,endsAt:null,user:'',room:'',...m};
@@ -311,6 +444,7 @@ function promote(){
         m.cycle=w.cycle||30;
         const waitMin=Math.max(0,Math.round((now()-(w.joinedAt||now()))/MIN));
         ensureStats(state);state.stats.assignments++;state.stats.waits++;state.stats.totalWaitMin+=waitMin;
+        recordWait(w.name,waitMin);
         addLog(`${w.name} auto-assigned to ${m.id} (queue #${i+1}, waited ${waitMin} min)`);
         toast(`🎉 ${w.name}: ${m.id} is yours — start within 10 min`);
         notify('DormLaundry Live',`${w.name}: ${m.id} is yours — start within 10 min`,w.name);
@@ -563,6 +697,13 @@ function renderFairness(){
       `<li class="tl-${e.kind}"><span>${e.icon} ${esc(e.text)}</span><small class="muted" data-ago="${e.t}">${ago(now()-e.t)}</small></li>`
     ).join(''):'<li class="empty">No fairness events yet — join the queue or play the 30-second story and the story will be written here.</li>');
   }
+  const led=$('fairnessLedger');
+  if(led){
+    const rows=fairnessLedger(state,now());
+    setHTML(led,rows.length?rows.map(r=>
+      `<li><span><b>${esc(r.name)}</b>${r.queued?` <small class="muted">in queue #${r.queuePos}</small>`:''}<br><small class="muted">${esc(r.reason)}</small></span><span style="text-align:right"><b>${r.debt}</b> <small class="muted">debt</small><br><small class="muted">waited ${r.waitedMin} min · ${r.completed} done${r.noShows?` · ${r.noShows} no-show`:''}${r.recentUses?` · used ${r.recentUses}× this week`:''}${r.lastUsedAt?` · last <span data-ago="${r.lastUsedAt}">${ago(now()-r.lastUsedAt)}</span>`:''}</small></span></li>`
+    ).join(''):'<li class="empty">No fairness debt yet — waits and completions will be recorded here, and anyone who waits a long time this week earns a bounded priority boost next time.</li>');
+  }
 }
 
 /* ---------- Core tick / render / actions ---------- */
@@ -576,7 +717,7 @@ function tick(){
       notify('DormLaundry Live',`${m.id} done — ${m.user||''} pick up your clothes`,m.user);
       ch=true;
     }else if(m.status==='reserved'&&m.endsAt&&t>=m.endsAt){
-      ensureStats(state);state.stats.expiries++;
+      ensureStats(state);state.stats.expiries++;recordNoShow(m.user);
       addLog(`${m.id} reservation expired (${m.user||'no-show'}) — back to the queue`);
       m.status='available';m.endsAt=null;m.user='';m.room='';ch=true;
     }else if(m.status==='done'&&m.doneAt&&t-m.doneAt<15*MIN){
@@ -587,7 +728,7 @@ function tick(){
       }
     }
     if(m.status==='done'&&m.doneAt&&t-m.doneAt>=15*MIN){
-      ensureStats(state);state.stats.autoReleases++;
+      ensureStats(state);state.stats.autoReleases++;recordCompletion(m.user);
       addLog(`${m.id} clothes unclaimed for 15 min — moved to the lost & found shelf, machine freed`);
       m.status='available';m.doneAt=null;m.user='';m.room='';ch=true;
     }
@@ -659,7 +800,7 @@ function render(){
   }).join(''));
   setHTML($('waitlist'),s.waitlist.length
     ?s.waitlist.map((w,i)=>{
-        return `<li><span><b>#${i+1} ${esc(w.name)}</b> <small>${esc(w.room?'Room '+w.room+' · ':'')}${esc(w.need)} · ${w.cycle||30}m cycle · joined <span data-ago="${w.joinedAt||t}">${ago(t-(w.joinedAt||t))}</span>${w.buddyWith?' · 🤝 buddy: '+esc(w.buddyWith):''}</small><br><small class="muted">${esc(queueWhy(s.waitlist,i))} · ${esc(etaText(etaFor(i)))}</small></span><button data-wait="${esc(w.name)}" aria-label="Cancel ${esc(w.name)}">Cancel</button></li>`;
+        return `<li><span><b>#${i+1} ${esc(w.name)}</b> <small>${esc(w.room?'Room '+w.room+' · ':'')}${esc(w.need)} · ${w.cycle||30}m cycle · joined <span data-ago="${w.joinedAt||t}">${ago(t-(w.joinedAt||t))}</span>${w.buddyWith?' · 🤝 buddy: '+esc(w.buddyWith):''}${w.boostMin?' · ⚖️ +'+w.boostMin+'m debt credit':''}</small><br><small class="muted">${esc(queueWhy(s.waitlist,i))} · ${esc(etaText(etaFor(i)))}</small></span><button data-wait="${esc(w.name)}" aria-label="Cancel ${esc(w.name)}">Cancel</button></li>`;
       }).join('')
     :'<li class="empty">No one waiting — machines are all yours 🎉</li>');
   renderBuddies();
@@ -715,13 +856,13 @@ function act(a,id,force,actor){
         toast(`${head.name} is first in line for that — join the waitlist, no cutting 🙂`);
         return false;
       }
-      if(head){state.waitlist.splice(state.waitlist.indexOf(head),1);clearBuddy(head.name);}
+      if(head){recordWait(head.name,(now()-(head.joinedAt||now()))/MIN);state.waitlist.splice(state.waitlist.indexOf(head),1);clearBuddy(head.name);}
       if(!typedName){toast('Enter your name above first — then Start 🙂');if(HAS_DOM)$('name').focus();return false;}
       name=typedName;room=typedRoom;
     }
     m.status='running';m.endsAt=now()+((m.cycle&&m.user===name)?m.cycle:cycle())*MIN;
     m.user=name||'—';m.room=room;m.doneAt=null;m.remindedLevel=0;m.brokenAt=null;
-    state.loads=(state.loads||0)+1;recordStart();
+    state.loads=(state.loads||0)+1;recordStart();recordUse(name);
     addLog(`${m.id} started${name?' by '+name:''}`);
     save();render();
     return true;
@@ -729,7 +870,7 @@ function act(a,id,force,actor){
     m.status='done';m.doneAt=now();m.endsAt=null;
     addLog(`${m.id} finished early — ${m.user||'owner'}, pick up your clothes!`);
   }else if(a==='pickup'||a==='pickupDryer'){
-    ensureStats(state);state.stats.pickups++;
+    ensureStats(state);state.stats.pickups++;recordCompletion(m.user);
     const owner=m.user,ownerRoom=m.room;
     addLog(`${m.id} picked up by ${owner||'owner'} — machine free`);
     m.status='available';m.doneAt=null;m.user='';m.room='';m.remindedLevel=0;promote();
@@ -769,7 +910,7 @@ function act(a,id,force,actor){
 }
 function cancel(i){
   const w=state.waitlist.splice(i,1)[0];
-  if(w){clearBuddy(w.name);addLog(`${w.name} left the waitlist`);toast(`${w.name} left the queue`);}
+  if(w){recordWait(w.name,(now()-(w.joinedAt||now()))/MIN);clearBuddy(w.name);addLog(`${w.name} left the waitlist`);toast(`${w.name} left the queue`);}
   save();render();
   return !!w;
 }
@@ -785,8 +926,20 @@ function joinQueue(name,room,cyc,nd){
   // One slot per person also means: already holding a reservation, you
   // cannot queue for a second machine at the same time.
   if(state.machines.some(m=>m.status==='reserved'&&normName(m.user)===normName(name)))return 'duplicate';
-  state.waitlist.push({name,room,cycle:cyc,need:nd,joinedAt:now()});
+  const debt=debtFor(name),credit=debt.creditMin;
+  const entry={name,room,cycle:cyc,need:nd,joinedAt:now(),
+    ...(credit>0?{boostMin:credit}:{})};
+  if(credit>0){
+    // Virtual arrival: insert ahead of everyone whose own effective
+    // arrival (real join minus their credit) is later than ours.
+    // Someone already waiting longer than the credit keeps their place.
+    const virtual=now()-credit*MIN;
+    let idx=state.waitlist.findIndex(w=>(w.joinedAt||now())-(w.boostMin||0)*MIN>virtual);
+    if(idx<0)idx=state.waitlist.length;
+    state.waitlist.splice(idx,0,entry);
+  }else state.waitlist.push(entry);
   addLog(`${name} joined the waitlist (${nd})`);
+  if(credit>0)addLog(`⚖️ Fairness debt: ${name} waited ${debt.waitedMin} min this week, completed ${debt.completed} load${debt.completed===1?'':'s'} — debt ${debt.debt}, priority boosted +${credit} min (placed #${state.waitlist.indexOf(entry)+1})`);
   promote();
   const assigned=state.machines.find(m=>m.status==='reserved'&&normName(m.user)===normName(name));
   return assigned?assigned.id:false; // machine id if promoted instantly
@@ -846,7 +999,7 @@ function runFairnessTrial(opts){
   const seenLog=new Set();
   const captureLog=()=>{for(const l of state.log)if(!seenLog.has(l)){seenLog.add(l);R.events.push(l.msg);}};
   try{
-    const s=seed();s.offset=0;s.waitlist=[];s.log=[];s.stats=defaultStats();
+    const s=seed();s.offset=0;s.waitlist=[];s.log=[];s.stats=defaultStats();s.ledger={};
     s.machines.forEach((m,i)=>{m.status='running';m.user='Seed'+(i+1);m.room='1';
       m.doneAt=null;m.brokenAt=null;m.cycle=30;m.endsAt=now()+(5+i*5)*MIN;});
     state=migrate(s);
@@ -956,6 +1109,96 @@ function trialReportHTML(R){
     +row('Queue recovered',R.recoveredAtMin===null?'—':R.recoveredAtMin+' min','after last disruption, queue empty')
     +row('Forgotten loads released',R.autoReleases,'auto-release kept machines moving')
     +`</div><p class="muted" style="margin-top:10px;line-height:1.55">Verdict: fairness held under attack — every cut was refused and counted in the audit, no honest student was blocked, and the queue drained on its own. Deterministic seed, same numbers every run; the test suite asserts them.</p>`;
+}
+
+
+/* ---------- Dispute replay export: one file an RA can actually read ---------- */
+// When two students disagree about who was first, "the app said so" is
+// not evidence. This builds a plain-Markdown incident report from the
+// same state the page shows -- audit timeline with timestamps, fairness
+// debt ledger, every blocked queue-cut, current queue and machines --
+// generated locally, downloaded or copied, nothing uploaded. It only
+// ever contains names/rooms typed on this page (initials work fine),
+// and it says so at the top, along with the honest caveat that machine
+// status here is self-reported on one device, not sensor truth.
+const mdEsc=v=>String(v??'').replace(/\\/g,'\\\\').replace(/\|/g,'\\|').replace(/\r?\n/g,' ');
+const isoT=t=>Number.isFinite(t)?new Date(t).toISOString():'—';
+function reportFilename(nowMs){
+  return 'dormlaundry-dispute-report-'+new Date(nowMs).toISOString().replace(/[:.]/g,'-')+'.md';
+}
+function buildDisputeReport(s,nowMs){
+  s=s||state;nowMs=nowMs===undefined?now():nowMs;
+  const stats={...defaultStats(),...(s.stats||{})};
+  const ledger=fairnessLedger(s,nowMs);
+  const timeline=fairnessTimeline(s.log,s.waitlist,nowMs,Infinity);
+  const blocked=timeline.filter(e=>e.kind==='blocked');
+  const lines=[];
+  lines.push('# DormLaundry Live — dispute replay report','');
+  lines.push(`- Generated: ${isoT(nowMs)} (device clock${s.offset?`, demo clock +${Math.round(s.offset/MIN)} min ahead`:''})`);
+  lines.push('- Privacy: this report only contains names/rooms typed on this page, generated locally in the browser. Nothing was uploaded. Share it only with your RA / hall staff, and check names before sending — initials are enough to identify a queue place.');
+  lines.push('- Caveat: machine status is self-reported on this one device, not sensor-verified. Timestamps are when actions were recorded on this page.','');
+  lines.push('## Room snapshot','');
+  lines.push('| Machine | Type | Status | Who |','|---|---|---|---|');
+  for(const m of s.machines||[])
+    lines.push(`| ${mdEsc(m.id)} | ${mdEsc(m.type)} | ${mdEsc(m.status)} | ${mdEsc(m.user||'—')}${m.room?' (room '+mdEsc(m.room)+')':''} |`);
+  lines.push('','## Queue right now (priority order)','');
+  if((s.waitlist||[]).length){
+    lines.push('| # | Name | Needs | Waited so far | Fairness-debt credit |','|---|---|---|---|---|');
+    s.waitlist.forEach((w,i)=>{
+      const waited=Math.max(0,Math.floor((nowMs-(w.joinedAt||nowMs))/MIN));
+      lines.push(`| ${i+1} | ${mdEsc(w.name)} | ${mdEsc(w.need)} | ${waited} min | ${w.boostMin?'+'+w.boostMin+' min (priority boosted)':'—'} |`);
+    });
+  }else lines.push('No one is waiting right now.');
+  lines.push('','## Fairness counters','');
+  for(const[k,v,hint]of fairnessSummary(stats))lines.push(`- ${k}: **${v}** — ${hint}`);
+  lines.push(`- ${fairnessVerdict(stats)}`,'');
+  lines.push('## Fairness Debt Ledger (last 7 days)','');
+  lines.push('Debt = minutes waited this week − 10 per completed load / no-show slot. Debt ≥ 15 earns a bounded priority credit (max +15 min of virtual queue time) on the next join; the reason is logged publicly below.','');
+  if(ledger.length){
+    lines.push('| Name | Waited this week | Completed | No-shows | Recent uses | Last used | Debt | Priority credit |','|---|---|---|---|---|---|---|---|');
+    for(const r of ledger)
+      lines.push(`| ${mdEsc(r.name)} | ${r.waitedMin} min | ${r.completed} | ${r.noShows} | ${r.recentUses} | ${r.lastUsedAt?isoT(r.lastUsedAt):'—'} | ${r.debt} | ${r.boostMin?'+'+r.boostMin+' min (applied)':r.creditMin?'+'+r.creditMin+' min ('+(r.queued?'banked':'next join')+')':'—'} |`);
+    lines.push('');
+    for(const r of ledger)lines.push(`- ${mdEsc(r.reason)}`);
+  }else lines.push('No fairness debt yet — no waits or completions recorded this week.');
+  lines.push('','## Blocked queue-cuts','');
+  if(blocked.length)for(const e of blocked)lines.push(`- ${isoT(e.t)} — ${mdEsc(e.text)}`);
+  else lines.push('None recorded — nobody has tried to cut the queue on this device.');
+  lines.push('','## Audit timeline (oldest first)','');
+  if(timeline.length)for(const e of timeline)
+    lines.push(`- ${isoT(e.t)} ${e.icon} ${mdEsc(e.text)}`);
+  else lines.push('No fairness events yet — join the queue or play the 30-second story and the story will be written here.');
+  lines.push('','---','Generated by DormLaundry Live (Cosmo Hacks 2026, College/University, solo by kskill). One slot per person; reservations expire after 10 min; unclaimed loads auto-release after 15 min; fairness-debt credit is capped at +15 min and never overrides a reservation.');
+  return lines.join('\n')+'\n';
+}
+function downloadDisputeReport(){
+  if(!HAS_DOM)return false;
+  if(storyRunning){toast('🎬 Demo story playing — export after it restores your data');return false;}
+  const text=buildDisputeReport(state,now());
+  try{
+    const url=URL.createObjectURL(new Blob([text],{type:'text/markdown'}));
+    const a=document.createElement('a');
+    a.href=url;a.download=reportFilename(now());
+    document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch(e){toast('Download failed in this browser — use Copy report instead');return false;}
+  toast('📄 Dispute report downloaded — only names typed on this page, check before sharing');
+  return true;
+}
+async function copyDisputeReport(){
+  if(!HAS_DOM)return false;
+  if(storyRunning){toast('🎬 Demo story playing — export after it restores your data');return false;}
+  const text=buildDisputeReport(state,now());
+  try{await navigator.clipboard.writeText(text);}
+  catch(e){
+    try{
+      const ta=document.createElement('textarea');
+      ta.value=text;document.body.appendChild(ta);ta.select();
+      document.execCommand('copy');ta.remove();
+    }catch(e2){toast('Copy failed in this browser — use Export (.md) instead');return false;}
+  }
+  toast('📋 Dispute report copied — paste it to your RA (only names typed on this page)');
+  return true;
 }
 
 /* ---------- One-click 30-second demo story (judge mode) ---------- */
@@ -1090,6 +1333,8 @@ function init(){
     clearTimeout(resetTimer);resetArmed=false;$('resetBtn').textContent='Reset demo data';
     state=seed();currentScenario=null;heatCache='';save();render();toast('Reset to demo data');};
   $('storyBtn').onclick=playStory;
+  const eb=$('exportBtn');if(eb)eb.onclick=downloadDisputeReport;
+  const cb=$('copyReportBtn');if(cb)cb.onclick=copyDisputeReport;
   const tb=$('trialBtn');
   if(tb)tb.onclick=()=>{if(storyRunning)return toast('🎬 Demo story playing');
     const R=runFairnessTrial();const el=$('trialResult');
@@ -1124,6 +1369,8 @@ if(typeof module!=='undefined'&&module.exports){
     clearBuddy,matchBuddies,normName,queueWhy,etaText,nextFreeMin,roomStatus,
     fairnessVerdict,reserveMachine,ord,displayPairs,cancelByName,notifyFor,clampCycle,
     storySteps,fairnessTimeline,laundryAdvice,SCENARIOS,scenarioState,applyScenario,
-    runFairnessTrial,trialReportHTML,
+    runFairnessTrial,trialReportHTML,fairnessLedger,debtFor,priorityCredit,
+    recordWait,recordCompletion,recordNoShow,recordUse,buildDisputeReport,
+    reportFilename,downloadDisputeReport,copyDisputeReport,
     getState:()=>state,setState:s=>{state=migrate(s);}};
 }

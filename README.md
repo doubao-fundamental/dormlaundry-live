@@ -62,6 +62,27 @@ everyone piles in at 8 PM because nobody knows when it is actually quiet.
   long, and who is still waiting right now (with their live wait).
   One slot per person: duplicate queue entries are rejected, and holding
   a reservation blocks queueing for a second machine.
+- **Fairness Debt Ledger.** FIFO is fair within one queue, but not across
+  a week: the student whose machine broke after a 40-minute wait starts
+  every new queue from zero. The ledger remembers each person's minutes
+  waited, loads completed, no-shows and recent use over the last 7 days
+  (recorded on assignment, cancel, pickup, no-show expiry and start).
+  Debt = waited − 10 per completed load / no-show slot. Debt ≥ 15 earns a
+  bounded priority credit on the next join — max +15 min of virtual queue
+  time — so a long-suffering student passes people who just arrived, but
+  never someone already waiting longer than the credit, and never a
+  reservation holder (reserve/start anti-cut guards are unchanged; direct
+  Reserve past the queue is still a cut, credit or not). Every boost is
+  explained in the public timeline ("Zoe waited 42 min this week —
+  priority boosted +11 min, placed #2") and badged on the queue entry.
+  Seed state ships Zoe with 42 min waited / debt 32 so the ledger is
+  visible immediately; debt decays after 7 days and is never self-claimed.
+- **Dispute replay export.** One click (Export .md / Copy report) builds a
+  Markdown incident report for an RA: audit timeline with timestamps,
+  fairness counters, the debt ledger with per-person reasons, every
+  blocked queue-cut, and the current queue/machines. Generated locally,
+  nothing uploaded; it only contains names/rooms typed on this page and
+  says so at the top, with the self-reported-status caveat.
 - **Notifications.** Opt-in browser notifications when *your* machine is
   assigned, your load finishes, and again at 5/10 minutes if your clothes
   are still sitting there — only for the name typed on this device, never
@@ -105,8 +126,10 @@ don't share one queue yet, and machine status is self-reported on this
 device — not sensor-verified. The UI says so plainly ("believe the machine")
 instead of presenting stale status as live truth, which is the single most
 common complaint about incumbent dorm-laundry apps. Identity is just a typed
-name, so one-slot-per-person is honour-system against deliberate impersonation
-(two students with the same name also collide). Notifications only fire
+name, so one-slot-per-person and the debt ledger are honour-system against
+deliberate impersonation (two students with the same name also share a
+ledger row) — the credit cap (+15 min) bounds what impersonation could
+ever buy, and every boost is publicly logged with its reason. Notifications only fire
 while this page is open in a browser that granted permission. Auto-release
 frees the slot in this system only; it does not authorise moving anyone's
 clothes — hall policy governs that. The heatmap covers 6 AM–9 PM and its
@@ -116,7 +139,7 @@ machine feeding the same state machine) is the next step.
 
 ## Tests
 ```bash
-node test_app.js   # 48 headless logic tests, no DOM, no dependencies
+node test_app.js   # 60 headless logic tests, no DOM, no dependencies
 ```
 
 ## Run it
@@ -126,7 +149,7 @@ use "Reset demo data" (click twice to confirm) to restore the seed state,
 or just press "▶ Play the 30-second story" at the top.
 
 ## Tech
-Vanilla HTML/CSS/JavaScript, single page (`index.html` + `app.js`, ~1,100 lines, plus `test_app.js`).
+Vanilla HTML/CSS/JavaScript, single page (`index.html` + `app.js`, ~1,400 lines, plus `test_app.js`).
 Built during the Cosmo Hacks build window (Dec 19, 2026 – Jan 18, 2027).
 
 ## AI disclosure
@@ -134,7 +157,7 @@ Core JavaScript drafted with DeepSeek (deepseek-v4.1-flash via MegaSeek) over
 multiple iterations, then hardened by the author — queue/ETA simulation, demand model, buddy matching,
 pickup-state logic — then reviewed, patched (reserved-machine start flow,
 done-machine ETA edge case, demo-story consistency) and tested by the author
-(48 headless logic tests in `test_app.js` covering type-aware promotion,
+(60 headless logic tests in `test_app.js` covering type-aware promotion,
 FIFO order, either-need type balancing, reserved-machine start/release and
 queue-cut guards, direct-reserve one-slot/no-cut rules, invalid state
 transitions, expiry, auto-release, per-type ETA simulation, duplicate-entry
@@ -143,8 +166,11 @@ explanations, room status, heatmap shape, fairness summary/verdict, XSS
 escaping, corrupt-save sanitization, either-waiter ETA simulation,
 notification targeting, matched-buddy display, cancel-by-name, wash→dry
 handoff, broken-report logging, pickup-escalation marking, the full
-four-act demo story, fairness-timeline classification and the
-go/wait advice rules, plus a DOM
+four-act demo story, fairness-timeline classification, the
+go/wait advice rules, fairness-debt calculation/decay, bounded priority
+insertion (never past a longer waiter, never stealing a reservation),
+ledger recording on assignment/pickup/cancel/no-show, dispute-report
+completeness and empty states, corrupt-ledger sanitization, plus a DOM
 smoke test of init/render/click flows).
 Page structure, copy and design by the author with AI assistance.
 

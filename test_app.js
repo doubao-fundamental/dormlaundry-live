@@ -767,4 +767,210 @@ t('adversarial trial is deterministic and report renders', () => {
   assert.ok(html.includes('false positives'));
 });
 
+
+t('fairness debt ledger: seed rows, debt formula, reasons, order', () => {
+  const s = fresh();
+  const rows = app.fairnessLedger(s, Date.now());
+  const zoe = rows[0];
+  assert.strictEqual(zoe.name, 'Zoe');            // highest debt first
+  assert.strictEqual(zoe.waitedMin, 42);
+  assert.strictEqual(zoe.completed, 1);
+  assert.strictEqual(zoe.debt, 32);               // 42 - 10*1
+  assert.strictEqual(zoe.creditMin, 15);          // min(15, floor(32/2))
+  assert.ok(zoe.reason.includes('Zoe waited 42 min this week'));
+  assert.ok(zoe.reason.includes('priority boosted +15 min'));
+  const sam = rows.find(r => r.name === 'Sam');
+  assert.strictEqual(sam.waitedMin, 21);          // 18 past + 3 live queue wait
+  assert.strictEqual(sam.debt, 11);
+  assert.strictEqual(sam.creditMin, 0);           // below the 15 threshold
+  assert.strictEqual(sam.queued, true);
+  assert.ok(rows.find(r => r.name === 'Priya').recentUses === 0);
+});
+
+t('fairness debt decays after 7 days and never goes negative', () => {
+  const nowMs = Date.now();
+  const s = fresh(st => {
+    st.waitlist = [];
+    st.ledger = {
+      old: { name: 'Old', waits: [{ t: nowMs - 8 * 24 * 60 * MIN, min: 90 }],
+        completions: [], noShows: [], uses: [], lastUsedAt: null },
+      busy: { name: 'Busy', waits: [{ t: nowMs - MIN, min: 5 }],
+        completions: [nowMs - MIN, nowMs - MIN, nowMs - MIN],
+        noShows: [nowMs - MIN], uses: [nowMs - MIN], lastUsedAt: nowMs - MIN },
+    };
+  });
+  const rows = app.fairnessLedger(s, nowMs);
+  assert.strictEqual(rows.find(r => r.name === 'Old').debt, 0);  // last week is gone
+  const busy = rows.find(r => r.name === 'Busy');
+  assert.strictEqual(busy.debt, 0);               // floored, not negative
+  assert.strictEqual(busy.completed, 3);
+  assert.strictEqual(busy.noShows, 1);
+  assert.strictEqual(busy.recentUses, 1);
+  assert.strictEqual(app.priorityCredit('Busy', s, nowMs), 0);
+});
+
+t('long waiter gets bounded priority on join, publicly explained', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    const t0 = Date.now();
+    st.waitlist = [
+      { name: 'LongWait', room: '1', cycle: 30, need: 'washer', joinedAt: t0 - 20 * MIN },
+      { name: 'Recent', room: '2', cycle: 30, need: 'washer', joinedAt: t0 - 5 * MIN },
+      { name: 'JustCame', room: '3', cycle: 30, need: 'washer', joinedAt: t0 - 1 * MIN },
+    ];
+    st.ledger = { zoe: { name: 'Zoe', waits: [{ t: t0 - 24 * 60 * MIN, min: 42 }],
+      completions: [t0 - 23 * 60 * MIN], noShows: [], uses: [], lastUsedAt: null } };
+    st.log = [];
+  });
+  assert.strictEqual(app.joinQueue('Zoe', '402', 30, 'washer'), false);
+  // +15 min virtual arrival: passes Recent/JustCame, never LongWait (20 min).
+  assert.deepStrictEqual(s.waitlist.map(w => w.name),
+    ['LongWait', 'Zoe', 'Recent', 'JustCame']);
+  assert.strictEqual(s.waitlist[1].boostMin, 15);
+  assert.ok(app.queueWhy(s.waitlist, 1).includes('fairness-debt credit'));
+  const boost = s.log.find(l => /priority boosted/.test(l.msg));
+  assert.ok(boost && boost.msg.includes('Zoe waited 42 min this week'));
+  assert.ok(boost.msg.includes('placed #2'));
+  const tl = app.fairnessTimeline(s.log, s.waitlist, Date.now());
+  assert.strictEqual(tl.find(e => /priority boosted/.test(e.text)).kind, 'debt');
+  // One slot per person still applies to boosted students.
+  assert.strictEqual(app.joinQueue('Zoe', '402', 30, 'dryer'), 'duplicate');
+});
+
+t('debt boost is capped and below-threshold debt does not jump', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    const t0 = Date.now();
+    st.waitlist = [{ name: 'Ahead', room: '1', cycle: 30, need: 'washer', joinedAt: t0 - 16 * MIN }];
+    st.ledger = {
+      huge: { name: 'Huge', waits: [{ t: t0 - MIN, min: 500 }], completions: [], noShows: [], uses: [], lastUsedAt: null },
+      small: { name: 'Small', waits: [{ t: t0 - MIN, min: 14 }], completions: [], noShows: [], uses: [], lastUsedAt: null },
+    };
+    st.log = [];
+  });
+  assert.strictEqual(app.priorityCredit('Huge'), 15);   // cap, not 250
+  app.joinQueue('Huge', '9', 30, 'washer');
+  assert.deepStrictEqual(s.waitlist.map(w => w.name), ['Ahead', 'Huge']); // 16 > 15
+  app.joinQueue('Small', '8', 30, 'washer');            // debt 14 < threshold
+  assert.deepStrictEqual(s.waitlist.map(w => w.name), ['Ahead', 'Huge', 'Small']);
+  assert.ok(!s.waitlist[2].boostMin);
+});
+
+t('debt boost never steals a reservation or cuts a claimed machine', () => {
+  const s = fresh(); // W3 reserved for Leo, Sam/Jo/Priya queued, Zoe debt 32
+  assert.strictEqual(app.act('start', 'W3', true, { name: 'Zoe', room: '402' }), false);
+  assert.strictEqual(s.stats.cutsBlocked, 1);
+  assert.strictEqual(s.machines.find(m => m.id === 'W3').user, 'Leo');
+  // Direct reserve past the queue is still a cut, credit or not.
+  const w2 = s.machines.find(m => m.id === 'W2');
+  w2.status = 'available'; w2.endsAt = null; w2.user = '';
+  assert.strictEqual(app.reserveMachine('Zoe', '402', 30, 'washer'), 'cut');
+});
+
+t('ledger records assignment waits, pickups, cancels and no-shows', () => {
+  const s = fresh(st => {
+    st.ledger = {}; st.log = [];
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    st.machines.find(m => m.id === 'W1').status = 'available';
+    st.waitlist = [{ name: 'Ana', room: '1', cycle: 30, need: 'washer', joinedAt: Date.now() - 25 * MIN }];
+  });
+  app.promote(); // Ana assigned after 25 min
+  let row = app.debtFor('Ana');
+  assert.strictEqual(row.waitedMin, 25);
+  assert.strictEqual(row.debt, 25);
+  assert.strictEqual(row.creditMin, 12);
+  // Starting records recent use; finishing + pickup records a completion.
+  assert.ok(app.act('start', 'W1', true, { name: 'Ana', room: '1' }));
+  assert.ok(app.act('finish', 'W1', true));
+  assert.ok(app.act('pickup', 'W1', true));
+  row = app.debtFor('Ana');
+  assert.strictEqual(row.completed, 1);
+  assert.strictEqual(row.recentUses, 1);
+  assert.strictEqual(row.debt, 15); // 25 - 10
+  // Cancelling after a wait banks that wait as debt.
+  app.joinQueue('Ben', '2', 30, 'washer'); // W1 free again -> instant assign
+  const s2 = app.getState();
+  assert.strictEqual(s2.machines.find(m => m.id === 'W1').user, 'Ben');
+  s2.offset = 12 * MIN; app.tick();        // Ben no-shows, reservation expires
+  assert.strictEqual(app.debtFor('Ben').noShows, 1);
+  fresh(st => {
+    st.ledger = {}; st.log = [];
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    st.waitlist = [{ name: 'Cat', room: '3', cycle: 30, need: 'dryer', joinedAt: Date.now() - 18 * MIN }];
+  });
+  assert.ok(app.cancelByName('Cat'));
+  assert.strictEqual(app.debtFor('Cat').waitedMin, 18);
+  assert.strictEqual(app.debtFor('Cat').creditMin, 9);
+});
+
+t('dispute report contains timeline, ledger, blocked cuts, timestamp', () => {
+  const s = fresh();
+  app.act('start', 'W3', true, { name: 'Mallory', room: '666' }); // blocked cut
+  const nowMs = Date.now();
+  const rep = app.buildDisputeReport(s, nowMs);
+  assert.ok(rep.startsWith('# DormLaundry Live — dispute replay report'));
+  assert.ok(rep.includes('Generated: ' + new Date(nowMs).toISOString()));
+  assert.ok(rep.includes('only contains names/rooms typed on this page'));
+  assert.ok(rep.includes('Nothing was uploaded'));
+  assert.ok(rep.includes('self-reported on this one device'));
+  assert.ok(rep.includes('## Fairness Debt Ledger'));
+  assert.ok(rep.includes('| Zoe | 42 min | 1 |'));
+  assert.ok(rep.includes('Zoe waited 42 min this week'));
+  assert.ok(rep.includes('## Blocked queue-cuts'));
+  assert.ok(rep.includes('Mallory tried to start W3, reserved for Leo — blocked'));
+  assert.ok(rep.includes('## Audit timeline (oldest first)'));
+  assert.ok(rep.includes('Sam joined the waitlist (washer)'));
+  assert.ok(rep.includes('## Queue right now'));
+  assert.ok(rep.includes('Queue-cuts blocked: **1**'));
+  assert.ok(!rep.includes('undefined') && !rep.includes('NaN'));
+  assert.ok(/^dormlaundry-dispute-report-.*\.md$/.test(app.reportFilename(nowMs)));
+});
+
+t('dispute report and ledger handle the empty state', () => {
+  const s = fresh(st => {
+    st.ledger = {}; st.log = []; st.waitlist = []; st.stats = app.defaultStats();
+    st.machines.forEach(m => { m.status = 'available'; m.user = ''; m.room = ''; m.endsAt = null; m.doneAt = null; });
+  });
+  assert.deepStrictEqual(app.fairnessLedger(s, Date.now()), []);
+  const rep = app.buildDisputeReport(s, Date.now());
+  assert.ok(rep.includes('No fairness debt yet'));
+  assert.ok(rep.includes('None recorded — nobody has tried to cut'));
+  assert.ok(rep.includes('No one is waiting right now'));
+  assert.ok(rep.includes('No fairness events yet'));
+  assert.ok(rep.includes('only contains names/rooms typed on this page'));
+  assert.ok(!rep.includes('undefined') && !rep.includes('NaN'));
+});
+
+t('migrate sanitizes corrupt ledger and keeps boost fields', () => {
+  const bad = app.seed();
+  bad.ledger = {
+    zoe: { name: 'Zoe', waits: [{ t: Date.now(), min: 999999 }, { t: 'x', min: 5 }, null],
+      completions: [Date.now(), 'x'], noShows: 'nope', uses: [], lastUsedAt: 'x' },
+    junk: { name: '', waits: [] },
+    alsojunk: 'hello',
+  };
+  bad.waitlist = [{ name: 'Zoe', room: '402', cycle: 30, need: 'washer',
+    joinedAt: Date.now(), boostMin: 99 }];
+  const m = app.migrate(bad);
+  assert.deepStrictEqual(Object.keys(m.ledger), ['zoe']);
+  assert.strictEqual(m.ledger.zoe.waits.length, 1);
+  assert.strictEqual(m.ledger.zoe.waits[0].min, 10080); // clamped
+  assert.strictEqual(m.ledger.zoe.completions.length, 1);
+  assert.deepStrictEqual(m.ledger.zoe.noShows, []);
+  assert.strictEqual(m.ledger.zoe.lastUsedAt, null);
+  assert.strictEqual(m.waitlist[0].boostMin, 15);       // clamped to cap
+  // Report escapes markdown-breaking names instead of corrupting tables.
+  const s = fresh(st => { st.waitlist = [{ name: 'A|B', room: '', cycle: 30, need: 'washer', joinedAt: Date.now() }]; });
+  assert.ok(app.buildDisputeReport(s, Date.now()).includes('A\\|B'));
+});
+
+t('adversarial trial leaves no ledger residue in the restored room', () => {
+  fresh();
+  const before = JSON.stringify(app.getState().ledger);
+  const R = app.runFairnessTrial();
+  assert.strictEqual(R.fifoViolations, 0);
+  assert.strictEqual(R.botCutSuccess, 0);
+  assert.strictEqual(JSON.stringify(app.getState().ledger), before);
+});
+
 console.log(`\n${passed} tests passed`);
