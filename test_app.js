@@ -973,4 +973,82 @@ t('adversarial trial leaves no ledger residue in the restored room', () => {
   assert.strictEqual(JSON.stringify(app.getState().ledger), before);
 });
 
+
+t('relay opt-in carries queue -> reservation -> running -> done', () => {
+  const s = fresh(st => {
+    st.waitlist = []; st.log = [];
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    Object.assign(st.machines.find(m => m.id === 'W1'), { status: 'available', user: '' });
+  });
+  // Direct reserve with opt-in, then start: flag survives to done.
+  assert.strictEqual(app.reserveMachine('Ana', '1', 30, 'washer', { relayOk: true }), 'W1');
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').relayOk, true);
+  assert.ok(app.act('start', 'W1', true, { name: 'Ana', room: '1' }));
+  assert.ok(app.act('finish', 'W1', true));
+  assert.strictEqual(app.relayState(s.machines.find(m => m.id === 'W1')).optedIn, true);
+  // Queue path: opted-in waiter promoted keeps the flag; non-opted does not.
+  fresh(st => {
+    st.waitlist = []; st.log = [];
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+  });
+  app.joinQueue('Ben', '2', 30, 'washer', { relayOk: true });
+  assert.strictEqual(app.getState().waitlist[0].relayOk, true);
+  const w1 = app.getState().machines.find(m => m.id === 'W1');
+  w1.status = 'available'; app.promote();
+  assert.strictEqual(w1.user, 'Ben'); assert.strictEqual(w1.relayOk, true);
+});
+
+t('relay pickup: opted-in + 10min late + next in line succeeds, logged with photo placeholder', () => {
+  const s = fresh(); // Zoe D3 done, relayOk in seed; Jo next for dryer
+  const d3 = s.machines.find(m => m.id === 'D3');
+  d3.doneAt = Date.now() - 11 * MIN;
+  app.tick(); // offers relay
+  assert.strictEqual(d3.relay.to, 'Jo');
+  assert.ok(s.log.some(l => /Relay offered on D3/.test(l.msg)));
+  assert.ok(app.act('relayPickup', 'D3', true, { name: 'Jo' }));
+  assert.strictEqual(s.stats.relays, 1);
+  assert.strictEqual(s.relayLog.length, 1);
+  assert.strictEqual(s.relayLog[0].owner, 'Zoe');
+  assert.strictEqual(s.relayLog[0].by, 'Jo');
+  assert.ok(/photo placeholder/.test(s.relayLog[0].photo));
+  assert.ok(s.log.some(l => /Relay pickup: Jo moved Zoe/.test(l.msg)));
+  // Machine freed fairly: Jo (next in line) is promoted onto it.
+  assert.strictEqual(d3.status, 'reserved'); assert.strictEqual(d3.user, 'Jo');
+  const rep = app.buildDisputeReport(s, Date.now());
+  assert.ok(rep.includes('## Relay pickups'));
+  assert.ok(rep.includes("Jo moved Zoe's load from D3"));
+  assert.ok(app.fairnessTimeline(s.log, s.waitlist, Date.now()).some(e => e.kind === 'relay'));
+});
+
+t('relay pickup refused without opt-in, too early, or by non-next person', () => {
+  const s = fresh();
+  const d3 = s.machines.find(m => m.id === 'D3');
+  d3.doneAt = Date.now() - 11 * MIN; d3.relayOk = false; d3.relay = null;
+  assert.strictEqual(app.act('relayPickup', 'D3', true, { name: 'Jo' }), false);
+  assert.strictEqual(d3.status, 'done'); assert.strictEqual(d3.user, 'Zoe');
+  d3.relayOk = true; d3.doneAt = Date.now() - 6 * MIN; // too early
+  assert.strictEqual(app.act('relayPickup', 'D3', true, { name: 'Jo' }), false);
+  d3.doneAt = Date.now() - 11 * MIN; // Sam needs a washer: not next for dryer
+  assert.strictEqual(app.act('relayPickup', 'D3', true, { name: 'Sam' }), false);
+  assert.strictEqual(s.stats.relayBlocked, 3);
+  assert.strictEqual(s.stats.relays, 0);
+  assert.strictEqual(s.relayLog.length, 0);
+});
+
+t('migrate sanitizes relay fields and old saves default to no opt-in', () => {
+  const bad = app.seed();
+  bad.relayLog = [{ t: Date.now(), machine: 'D3', owner: 'Zoe', by: 'Jo', photo: 'x' },
+    { t: 'no', owner: 'A', by: 'B' }, null];
+  bad.waitlist = [{ name: 'Ana', room: '1', cycle: 30, need: 'washer', joinedAt: Date.now(), relayOk: 'yes' }];
+  const m = app.migrate(bad);
+  assert.strictEqual(m.relayLog.length, 1);
+  assert.strictEqual(m.waitlist[0].relayOk, undefined); // only literal true opts in
+  assert.strictEqual(m.stats.relays, 0);
+  const old = app.seed(); delete old.relayLog;
+  old.machines.forEach(x => { delete x.relayOk; delete x.relay; });
+  const m2 = app.migrate(old);
+  assert.deepStrictEqual(m2.relayLog, []);
+  assert.ok(m2.machines.every(x => x.relayOk === false));
+});
+
 console.log(`\n${passed} tests passed`);

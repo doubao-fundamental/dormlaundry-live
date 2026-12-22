@@ -116,6 +116,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
       <option value="45" selected>45 min cycle</option>
       <option value="60">60 min cycle</option>
     </select>
+    <label class="muted" style="display:flex;align-items:center;gap:6px;font-size:13px;flex:1;min-width:200px"><input type="checkbox" id="relayOk" style="flex:0;min-width:auto"> 🤝 Relay opt-in: if I'm 10+ min late picking up, the next person in line may move my load to the shelf (photo placeholder logged)</label>
     <button id="reserveBtn">Reserve a machine</button>
     <button id="joinBtn" class="ghost">Join waitlist</button>
   </div>
@@ -148,7 +149,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
   <h2>Waitlist — the fair queue</h2>
   <p class="muted" style="margin-bottom:10px;line-height:1.55">First-come, first-served <b>per machine type</b>: a freed dryer goes to the
   first person who needs a dryer, and nobody waiting for a washer loses their place to a machine they cannot use.
-  Anyone owed fairness debt (see the ledger below) joins with a bounded, publicly explained priority credit. Reservations expire after 10 minutes, finished loads nag their owner to pick up, and unclaimed clothes
+  Anyone owed fairness debt (see the ledger below) joins with a bounded, publicly explained priority credit. Reservations expire after 10 minutes, finished loads nag their owner to pick up, an opted-in owner 10+ min late can be relay-picked-up by the next in line (photo placeholder logged, never without opt-in), and unclaimed clothes
   auto-release after 15 minutes — so the queue always keeps moving. Auto-release only frees the slot in this system; follow your hall's policy before ever moving someone else's clothes.</p>
   <ul id="waitlist"></ul>
 </section>

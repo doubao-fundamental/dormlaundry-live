@@ -42,7 +42,7 @@ const HAS_DOM=typeof document!=='undefined'&&typeof localStorage!=='undefined';
 let state=HAS_DOM?load():seed();
 let storyRunning=false, heatCache='', currentScenario=null;
 
-function defaultStats(){return{assignments:0,expiries:0,autoReleases:0,cutsBlocked:0,pickups:0,totalWaitMin:0,waits:0,buddyMatches:0};}
+function defaultStats(){return{assignments:0,expiries:0,autoReleases:0,cutsBlocked:0,pickups:0,totalWaitMin:0,waits:0,buddyMatches:0,relays:0,relayBlocked:0};}
 function ensureStats(s){s.stats={...defaultStats(),...(s.stats||{})};return s;}
 function fairnessSummary(stats){
   const st={...defaultStats(),...(stats||{})};
@@ -52,7 +52,8 @@ function fairnessSummary(stats){
     ['No-show expiries',String(st.expiries),'reservations returned after 10 min'],
     ['Forgotten loads auto-released',String(st.autoReleases),'clothes moved to lost & found at 15 min'],
     ['Queue-cuts blocked',String(st.cutsBlocked),'reserve/start attempts refused'],
-    ['Buddy matches',String(st.buddyMatches),'washer+dryer hand-offs paired']
+    ['Buddy matches',String(st.buddyMatches),'washer+dryer hand-offs paired'],
+    ['Relay pickups',String(st.relays),'opted-in loads moved to the shelf by the next in line, photo placeholder logged']
   ];
 }
 function fairnessVerdict(stats){
@@ -65,7 +66,7 @@ function fairnessVerdict(stats){
    ordered oldest-first (who was blocked, who got assigned after waiting
    how long), then everyone still waiting with their live wait so far.
    Drafted with DeepSeek (MegaSeek), reviewed and adapted. */
-const TIMELINE_ICONS={blocked:'⛔',assigned:'🎉',joined:'🧺',pickup:'✅',expired:'⌛',
+const TIMELINE_ICONS={blocked:'⛔',assigned:'🎉',joined:'🧺',pickup:'✅',expired:'⌛',relay:'🤝',
   'auto-release':'🧦',buddy:'🤝',finished:'🔔',started:'▶️',left:'👋',broken:'🔧',waiting:'⏳',debt:'⚖️',other:'•'};
 function timelineKind(msg){
   if(/priority boosted|fairness debt/i.test(msg))return 'debt';
@@ -73,6 +74,7 @@ function timelineKind(msg){
   if(/auto-assigned/.test(msg))return 'assigned';
   if(/unclaimed|lost & found/.test(msg))return 'auto-release';
   if(/reservation expired/.test(msg))return 'expired';
+  if(/relay/i.test(msg))return 'relay';
   if(/picked up/.test(msg))return 'pickup';
   if(/joined the waitlist/.test(msg))return 'joined';
   if(/matched as laundry buddies/.test(msg))return 'buddy';
@@ -229,7 +231,7 @@ function duplicateInQueue(waitlist,name){
 function seed(){
   const D=Date.now();
   const mk=(id,type,status,o={})=>({id,type,status,endsAt:null,doneAt:null,user:'',room:'',...o});
-  return{offset:0,loads:2,history:{},stats:defaultStats(),
+  return{offset:0,loads:2,history:{},stats:defaultStats(),relayLog:[],
     ledger:{
       zoe:{name:'Zoe',waits:[{t:D-2*24*60*MIN,min:42}],completions:[D-2*24*60*MIN+50*MIN],noShows:[],uses:[D-9*MIN],lastUsedAt:D-9*MIN},
       sam:{name:'Sam',waits:[{t:D-24*60*MIN,min:18}],completions:[D-24*60*MIN+40*MIN],noShows:[],uses:[D-24*60*MIN+20*MIN],lastUsedAt:D-24*60*MIN+20*MIN},
@@ -252,7 +254,7 @@ function seed(){
       mk('W4','washer','broken'),
       mk('D1','dryer','running',{endsAt:D+2*MIN,user:'Mia',room:'305'}),
       mk('D2','dryer','running',{endsAt:D+25*MIN,user:'Noah',room:'221'}),
-      mk('D3','dryer','done',{doneAt:D-7*MIN,user:'Zoe',room:'402'}),
+      mk('D3','dryer','done',{doneAt:D-7*MIN,user:'Zoe',room:'402',relayOk:true}),
       mk('D4','dryer','broken')
     ]};
 }
@@ -332,6 +334,10 @@ function migrate(s){
       .map(([k,v])=>[k,Math.floor(v)])):{};
   s.log=Array.isArray(s.log)?s.log.filter(l=>l&&typeof l.msg==='string'&&Number.isFinite(l.t)).slice(-100):[];
   ensureStats(s);
+  s.relayLog=(Array.isArray(s.relayLog)?s.relayLog:[])
+    .filter(r=>r&&Number.isFinite(r.t)&&cleanName(r.owner)&&cleanName(r.by))
+    .map(r=>({t:r.t,machine:String(r.machine||'').slice(0,8),owner:cleanName(r.owner),
+      by:cleanName(r.by),photo:String(r.photo||'photo placeholder').slice(0,120)})).slice(-50);
   for(const k in s.stats)if(!Number.isFinite(s.stats[k])||s.stats[k]<0)s.stats[k]=0;
   s.waitlist=(Array.isArray(s.waitlist)?s.waitlist:[])
     .filter(w=>w&&cleanName(w.name))
@@ -340,7 +346,8 @@ function migrate(s){
       joinedAt:Number.isFinite(w.joinedAt)?w.joinedAt:Date.now(),
       cycle:clampCycle(w.cycle),
       ...(Number.isFinite(w.boostMin)&&w.boostMin>0?{boostMin:Math.min(15,Math.floor(w.boostMin))}:{}),
-      ...(cleanName(w.buddyWith)?{buddyWith:cleanName(w.buddyWith)}:{})}));
+      ...(cleanName(w.buddyWith)?{buddyWith:cleanName(w.buddyWith)}:{}),
+      ...(w.relayOk===true?{relayOk:true}:{})}));
   const rawLedger=(s.ledger&&typeof s.ledger==='object'&&!Array.isArray(s.ledger))?s.ledger:{};
   s.ledger={};
   {
@@ -365,6 +372,10 @@ function migrate(s){
     out.doneAt=Number.isFinite(m.doneAt)?m.doneAt:null;
     out.brokenAt=Number.isFinite(m.brokenAt)?m.brokenAt:null;
     out.remindedLevel=[0,1,2].includes(m.remindedLevel)?m.remindedLevel:0;
+    out.relayOk=m.relayOk===true;
+    out.relay=(m.relay&&cleanName(m.relay.to)&&Number.isFinite(m.relay.offeredAt))
+      ?{to:cleanName(m.relay.to),offeredAt:m.relay.offeredAt}:null;
+    if(out.status!=='done')out.relay=null;
     if(out.cycle!==undefined)out.cycle=clampCycle(out.cycle);
     // Impossible combos from corrupt/old saves must not wedge the room:
     // running/reserved with no end time would block forever and make
@@ -372,7 +383,7 @@ function migrate(s){
     if((out.status==='running'||out.status==='reserved')&&!out.endsAt){
       out.status='available';out.user='';out.room='';}
     if(out.status==='done'&&!out.doneAt)out.doneAt=Date.now();
-    if(out.status==='available'){out.endsAt=null;out.doneAt=null;out.user='';out.room='';out.brokenAt=null;}
+    if(out.status==='available'){out.endsAt=null;out.doneAt=null;out.user='';out.room='';out.brokenAt=null;out.relayOk=false;out.relay=null;}
     return out;
   });
   if(!s.machines.length)s.machines=seed().machines;
@@ -439,7 +450,7 @@ function promote(){
       if(m){
         state.waitlist.splice(i,1);
         clearBuddy(w.name); // leaving the queue ends the buddy pairing
-        m.status='reserved';m.user=w.name;m.room=w.room||'';m.doneAt=null;
+        m.status='reserved';m.user=w.name;m.room=w.room||'';m.doneAt=null;m.relayOk=w.relayOk===true;m.relay=null;
         m.endsAt=now()+10*MIN; // 10 min to come down and start
         m.cycle=w.cycle||30;
         const waitMin=Math.max(0,Math.round((now()-(w.joinedAt||now()))/MIN));
@@ -618,6 +629,28 @@ function pickupState(m){
   const elapsedMin=Math.max(0,Math.floor((now()-(m.doneAt??now()))/MIN));
   return{elapsedMin,level:elapsedMin>=10?2:elapsedMin>=5?1:0};
 }
+/* ---------- Relay pickup: opted-in timeout hand-off ---------- */
+// The #1 dorm fight is a finished load nobody collects. At booking time
+// the owner may opt in: "if I am 10+ min late, the next person in line
+// for this machine type may move my clothes to the shelf". Only that
+// next-in-line person may relay, only after 10 min, and the move is
+// logged with a photo placeholder (a record that a photo of the load
+// on the shelf belongs here -- this single-device demo stores no image
+// and uploads nothing) into the audit timeline and dispute report.
+// No opt-in = no relay, ever: the attempt is refused and counted.
+const RELAY_AFTER_MIN=10;
+function relayCandidate(m,waitlist){
+  if(!m||m.status!=='done')return null;
+  return (waitlist||state.waitlist).find(w=>(w.need==='either'||w.need===m.type)
+    &&normName(w.name)!==normName(m.user))||null;
+}
+function relayState(m){
+  if(m.status!=='done')return null;
+  const p=pickupState(m),next=relayCandidate(m);
+  return{optedIn:m.relayOk===true,elapsedMin:p.elapsedMin,
+    ready:m.relayOk===true&&p.elapsedMin>=RELAY_AFTER_MIN&&!!next,
+    next:next?next.name:null,offeredTo:m.relay?m.relay.to:null};
+}
 
 /* ---------- Laundry buddies: complementary needs + dryer splits ---------- */
 function buddyPairs(waitlist){
@@ -719,7 +752,7 @@ function tick(){
     }else if(m.status==='reserved'&&m.endsAt&&t>=m.endsAt){
       ensureStats(state);state.stats.expiries++;recordNoShow(m.user);
       addLog(`${m.id} reservation expired (${m.user||'no-show'}) — back to the queue`);
-      m.status='available';m.endsAt=null;m.user='';m.room='';ch=true;
+      m.status='available';m.endsAt=null;m.user='';m.room='';m.relayOk=false;m.relay=null;ch=true;
     }else if(m.status==='done'&&m.doneAt&&t-m.doneAt<15*MIN){
       const lvl=pickupState(m).level;
       if(lvl>(m.remindedLevel||0)){
@@ -727,10 +760,18 @@ function tick(){
         notify('DormLaundry Live',`${m.id}: your clothes have waited ${lvl===2?'10':'5'} min — auto-release at 15 min`,m.user);
       }
     }
+    if(m.status==='done'&&m.doneAt&&t-m.doneAt>=RELAY_AFTER_MIN*MIN&&m.relayOk&&!m.relay){
+      const next=relayCandidate(m);
+      if(next){
+        m.relay={to:next.name,offeredAt:t};ch=true;
+        addLog(`🤝 Relay offered on ${m.id}: ${m.user||'owner'} opted in and is ${Math.floor((t-m.doneAt)/MIN)} min late — ${next.name}, next in line, may move the load to the shelf (photo placeholder logged)`);
+        notify('DormLaundry Live',`${m.id}: relay pickup is yours, ${next.name} — ${m.user||'owner'} opted in`,next.name);
+      }
+    }
     if(m.status==='done'&&m.doneAt&&t-m.doneAt>=15*MIN){
       ensureStats(state);state.stats.autoReleases++;recordCompletion(m.user);
       addLog(`${m.id} clothes unclaimed for 15 min — moved to the lost & found shelf, machine freed`);
-      m.status='available';m.doneAt=null;m.user='';m.room='';ch=true;
+      m.status='available';m.doneAt=null;m.user='';m.room='';m.relayOk=false;m.relay=null;ch=true;
     }
   }
   if(promote())ch=true;
@@ -785,12 +826,16 @@ function render(){
       cd=`<span class="cd" data-ends="${m.endsAt}">${fmt(m.endsAt-t)}</span><small class="muted">${m.status==='reserved'?'to start before it goes back to the queue':'left in cycle'}</small>`;
     if(m.status==='done'){
       const p=pickupState(m);
-      extra=`<div class="pickup level${p.level}">${p.level===2?'🚨':p.level===1?'⏰':'🔔'} Done ${p.elapsedMin} min ago — ${esc(m.user||'owner')}, pick up your clothes!${p.level>=1?' Others are waiting.':''}${p.level===2?' Auto-releases at 15 min.':''}</div>`;
+      const rs=relayState(m);
+      extra=`<div class="pickup level${p.level}">${p.level===2?'🚨':p.level===1?'⏰':'🔔'} Done ${p.elapsedMin} min ago — ${esc(m.user||'owner')}, pick up your clothes!${p.level>=1?' Others are waiting.':''}${p.level===2?' Auto-releases at 15 min.':''}<br>${rs.optedIn
+        ?(rs.ready?`🤝 Relay ready: ${esc(rs.next)} (next in line) may move this load to the shelf — owner opted in, photo placeholder will be logged.`
+          :`🤝 Owner opted in to relay pickup${rs.next?` by ${esc(rs.next)} (next in line)`:''} if ${RELAY_AFTER_MIN}+ min late.`)
+        :'🔒 Owner did not opt in to relay pickup — please do not move their clothes.'}</div>`;
     }
     if(m.status==='available')btns=`<button data-act="start" data-id="${m.id}">Start cycle</button><button data-act="break" data-id="${m.id}">Report broken</button>`;
     else if(m.status==='broken')btns=`<button data-act="repair" data-id="${m.id}">Mark repaired</button>`;
     else if(m.status==='reserved')btns=`<button data-act="start" data-id="${m.id}">Start cycle</button><button data-act="release" data-id="${m.id}">Release</button>`;
-    else if(m.status==='done')btns=`<button data-act="pickup" data-id="${m.id}">Picked up ✓</button>${m.type==='washer'?`<button data-act="pickupDryer" data-id="${m.id}">Picked up + dryer queue</button>`:''}`;
+    else if(m.status==='done')btns=`<button data-act="pickup" data-id="${m.id}">Picked up ✓</button>${m.type==='washer'?`<button data-act="pickupDryer" data-id="${m.id}">Picked up + dryer queue</button>`:''}${relayState(m).ready?`<button data-act="relayPickup" data-id="${m.id}">🤝 Relay pickup by ${esc(relayState(m).next)}</button>`:''}`;
     else btns=`<button data-act="finish" data-id="${m.id}">Finish early</button><button data-act="break" data-id="${m.id}">Report broken</button>`;
     const brokenNote=m.status==='broken'
       ?`<div class="pickup">🔧 Reported broken${m.brokenAt?` <span data-ago="${m.brokenAt}">${ago(t-m.brokenAt)}</span>`:''} — self-reported, unverified. Works fine? Mark repaired and the queue will use it.</div>`:'';
@@ -800,7 +845,7 @@ function render(){
   }).join(''));
   setHTML($('waitlist'),s.waitlist.length
     ?s.waitlist.map((w,i)=>{
-        return `<li><span><b>#${i+1} ${esc(w.name)}</b> <small>${esc(w.room?'Room '+w.room+' · ':'')}${esc(w.need)} · ${w.cycle||30}m cycle · joined <span data-ago="${w.joinedAt||t}">${ago(t-(w.joinedAt||t))}</span>${w.buddyWith?' · 🤝 buddy: '+esc(w.buddyWith):''}${w.boostMin?' · ⚖️ +'+w.boostMin+'m debt credit':''}</small><br><small class="muted">${esc(queueWhy(s.waitlist,i))} · ${esc(etaText(etaFor(i)))}</small></span><button data-wait="${esc(w.name)}" aria-label="Cancel ${esc(w.name)}">Cancel</button></li>`;
+        return `<li><span><b>#${i+1} ${esc(w.name)}</b> <small>${esc(w.room?'Room '+w.room+' · ':'')}${esc(w.need)} · ${w.cycle||30}m cycle · joined <span data-ago="${w.joinedAt||t}">${ago(t-(w.joinedAt||t))}</span>${w.buddyWith?' · 🤝 buddy: '+esc(w.buddyWith):''}${w.relayOk?' · 🤝 relay opt-in':''}${w.boostMin?' · ⚖️ +'+w.boostMin+'m debt credit':''}</small><br><small class="muted">${esc(queueWhy(s.waitlist,i))} · ${esc(etaText(etaFor(i)))}</small></span><button data-wait="${esc(w.name)}" aria-label="Cancel ${esc(w.name)}">Cancel</button></li>`;
       }).join('')
     :'<li class="empty">No one waiting — machines are all yours 🎉</li>');
   renderBuddies();
@@ -820,7 +865,7 @@ function act(a,id,force,actor){
   // State-machine guard: every action is only valid from its own state,
   // so no path (stale button, double click) can free a running machine
   // or "repair" one out from under its owner.
-  const validFrom={start:['available','reserved'],finish:['running'],pickup:['done'],pickupDryer:['done'],
+  const validFrom={start:['available','reserved'],finish:['running'],pickup:['done'],pickupDryer:['done'],relayPickup:['done'],
     release:['reserved'],break:['available','running','reserved','done'],repair:['broken']};
   if(!validFrom[a]||!validFrom[a].includes(m.status)){
     toast(`${m.id} is ${m.status} now — that action no longer applies`);
@@ -861,7 +906,9 @@ function act(a,id,force,actor){
       name=typedName;room=typedRoom;
     }
     m.status='running';m.endsAt=now()+((m.cycle&&m.user===name)?m.cycle:cycle())*MIN;
-    m.user=name||'—';m.room=room;m.doneAt=null;m.remindedLevel=0;m.brokenAt=null;
+    m.user=name||'—';m.room=room;m.doneAt=null;m.remindedLevel=0;m.brokenAt=null;m.relay=null;
+    if(actor&&actor.relayOk!==undefined)m.relayOk=actor.relayOk===true;
+    else if(HAS_DOM&&$('relayOk'))m.relayOk=$('relayOk').checked===true;
     state.loads=(state.loads||0)+1;recordStart();recordUse(name);
     addLog(`${m.id} started${name?' by '+name:''}`);
     save();render();
@@ -869,16 +916,37 @@ function act(a,id,force,actor){
   }else if(a==='finish'){
     m.status='done';m.doneAt=now();m.endsAt=null;
     addLog(`${m.id} finished early — ${m.user||'owner'}, pick up your clothes!`);
+  }else if(a==='relayPickup'){
+    const rs=relayState(m);
+    const by=cleanName(actor?actor.name:inputVal('name'))||rs.next||'';
+    const refuse=why=>{
+      ensureStats(state);state.stats.relayBlocked++;
+      addLog(`⛔ Relay pickup on ${m.id} refused — ${why}`);
+      save();render();toast(`🤝 Relay refused: ${why}`);return false;};
+    if(!rs.optedIn)return refuse(`${m.user||'the owner'} did not opt in to relay pickup`);
+    if(rs.elapsedMin<RELAY_AFTER_MIN)return refuse(`only ${rs.elapsedMin} min late, relay opens at ${RELAY_AFTER_MIN} min`);
+    if(!rs.next)return refuse('nobody is next in line for this machine type');
+    if(normName(by)!==normName(rs.next))return refuse(`only ${rs.next}, next in line, may relay this load`);
+    if(normName(by)===normName(m.user))return refuse('the owner picking up is a normal pickup, not a relay');
+    ensureStats(state);state.stats.relays++;state.stats.pickups++;recordCompletion(m.user);
+    const owner=m.user;
+    const photo='photo placeholder: load on the shelf next to '+m.id+' (no image stored or uploaded in this demo)';
+    if(!Array.isArray(state.relayLog))state.relayLog=[];
+    state.relayLog.push({t:now(),machine:m.id,owner,by:rs.next,photo});
+    addLog(`🤝 Relay pickup: ${rs.next} moved ${owner||'owner'}'s clothes from ${m.id} to the shelf after ${rs.elapsedMin} min (owner opted in; ${photo}) — machine free`);
+    m.status='available';m.doneAt=null;m.user='';m.room='';m.remindedLevel=0;m.relayOk=false;m.relay=null;
+    promote();
+    toast(`🤝 Relay done — ${owner||'owner'}'s load is on the shelf, ${m.id} freed fairly`);
   }else if(a==='pickup'||a==='pickupDryer'){
     ensureStats(state);state.stats.pickups++;recordCompletion(m.user);
-    const owner=m.user,ownerRoom=m.room;
+    const owner=m.user,ownerRoom=m.room,ownerRelay=m.relayOk===true;
     addLog(`${m.id} picked up by ${owner||'owner'} — machine free`);
-    m.status='available';m.doneAt=null;m.user='';m.room='';m.remindedLevel=0;promote();
+    m.status='available';m.doneAt=null;m.user='';m.room='';m.remindedLevel=0;m.relayOk=false;m.relay=null;promote();
     // The wash->dry handoff is where dorm laundry actually stalls: one
     // tap puts the owner straight into the dryer queue (fairly, at the
     // back) instead of making them re-join from scratch.
     if(a==='pickupDryer'&&owner){
-      const r=joinQueue(owner,ownerRoom,45,'dryer');
+      const r=joinQueue(owner,ownerRoom,45,'dryer',{relayOk:ownerRelay});
       if(r==='duplicate')toast(`${owner} already has a slot — not queued twice 🙂`);
       else if(!r)toast(`🧺 ${owner} joined the dryer queue — no re-typing, no lost place`);
     }
@@ -894,15 +962,15 @@ function act(a,id,force,actor){
       return false;
     }
     m.status='available';m.endsAt=null;
-    addLog(`${m.id} released by ${m.user||'owner'}`);m.user='';m.room='';promote();
+    addLog(`${m.id} released by ${m.user||'owner'}`);m.user='';m.room='';m.relayOk=false;m.relay=null;promote();
   }else if(a==='break'){
     const prev=m.status,reporter=cleanName(actor?actor.name:inputVal('name'));
     m.status='broken';m.endsAt=null;m.doneAt=null;m.brokenAt=now();
     addLog(`${m.id} reported out of order${reporter?` by ${reporter}`:''} (self-reported, unverified)${prev==='running'&&m.user?` mid-cycle (${m.user}, collect your clothes)`:prev==='reserved'&&m.user?` — ${m.user}'s reservation is gone, please rejoin the queue`:prev==='done'&&m.user?` with ${m.user}'s clothes inside`:''}`);
-    m.user='';m.room='';m.remindedLevel=0;
+    m.user='';m.room='';m.remindedLevel=0;m.relayOk=false;m.relay=null;
     toast(`🔧 ${m.id} marked out of order — queue ETAs updated, nobody will be sent to it`);
   }else if(a==='repair'){
-    m.status='available';m.endsAt=null;m.doneAt=null;m.user='';m.room='';m.brokenAt=null;
+    m.status='available';m.endsAt=null;m.doneAt=null;m.user='';m.room='';m.brokenAt=null;m.relayOk=false;m.relay=null;
     addLog(`${m.id} repaired — back in service`);promote();
   }
   save();render();
@@ -918,7 +986,7 @@ function cancelByName(name){
   const i=state.waitlist.findIndex(w=>normName(w.name)===normName(name));
   return i<0?false:cancel(i);
 }
-function joinQueue(name,room,cyc,nd){
+function joinQueue(name,room,cyc,nd,opts){
   name=cleanName(name);room=cleanRoom(room);cyc=clampCycle(cyc);
   nd=NEEDS.includes(nd)?nd:'either';
   if(!name)return 'invalid';
@@ -928,7 +996,8 @@ function joinQueue(name,room,cyc,nd){
   if(state.machines.some(m=>m.status==='reserved'&&normName(m.user)===normName(name)))return 'duplicate';
   const debt=debtFor(name),credit=debt.creditMin;
   const entry={name,room,cycle:cyc,need:nd,joinedAt:now(),
-    ...(credit>0?{boostMin:credit}:{})};
+    ...(credit>0?{boostMin:credit}:{}),
+    ...(opts&&opts.relayOk===true?{relayOk:true}:{})};
   if(credit>0){
     // Virtual arrival: insert ahead of everyone whose own effective
     // arrival (real join minus their credit) is later than ours.
@@ -947,7 +1016,7 @@ function joinQueue(name,room,cyc,nd){
 /* Direct reservation, same fairness rules as every other path: one slot
    per person (queued or already reserved = refused), either-need takes
    the less-demanded type, and nobody reserves past the queue. */
-function reserveMachine(name,room,cyc,nd){
+function reserveMachine(name,room,cyc,nd,opts){
   name=cleanName(name);room=cleanRoom(room);cyc=clampCycle(cyc);
   nd=NEEDS.includes(nd)?nd:'either';
   if(!name)return 'invalid';
@@ -961,7 +1030,7 @@ function reserveMachine(name,room,cyc,nd){
     promote(); // hand it to whoever was actually waiting
     return 'cut';
   }
-  m.status='reserved';m.user=name;m.room=room;m.cycle=cyc;m.endsAt=now()+10*MIN;m.doneAt=null;
+  m.status='reserved';m.user=name;m.room=room;m.cycle=cyc;m.endsAt=now()+10*MIN;m.doneAt=null;m.relayOk=!!(opts&&opts.relayOk===true);m.relay=null;
   addLog(`${name} reserved ${m.id}`);
   return m.id;
 }
@@ -1161,6 +1230,11 @@ function buildDisputeReport(s,nowMs){
     lines.push('');
     for(const r of ledger)lines.push(`- ${mdEsc(r.reason)}`);
   }else lines.push('No fairness debt yet — no waits or completions recorded this week.');
+  lines.push('','## Relay pickups (opted-in timeout hand-offs)','');
+  const relays=Array.isArray(s.relayLog)?s.relayLog:[];
+  if(relays.length)for(const r of relays)
+    lines.push(`- ${isoT(r.t)} — ${mdEsc(r.by)} moved ${mdEsc(r.owner)}'s load from ${mdEsc(r.machine)} to the shelf (owner had opted in at booking; ${mdEsc(r.photo)})`);
+  else lines.push('None recorded. Relay only ever happens when the owner opted in at booking, is 10+ min late, and the next person in line for that machine type does the move.');
   lines.push('','## Blocked queue-cuts','');
   if(blocked.length)for(const e of blocked)lines.push(`- ${isoT(e.t)} — ${mdEsc(e.text)}`);
   else lines.push('None recorded — nobody has tried to cut the queue on this device.');
@@ -1168,7 +1242,7 @@ function buildDisputeReport(s,nowMs){
   if(timeline.length)for(const e of timeline)
     lines.push(`- ${isoT(e.t)} ${e.icon} ${mdEsc(e.text)}`);
   else lines.push('No fairness events yet — join the queue or play the 30-second story and the story will be written here.');
-  lines.push('','---','Generated by DormLaundry Live (Cosmo Hacks 2026, College/University, solo by kskill). One slot per person; reservations expire after 10 min; unclaimed loads auto-release after 15 min; fairness-debt credit is capped at +15 min and never overrides a reservation.');
+  lines.push('','---','Generated by DormLaundry Live (Cosmo Hacks 2026, College/University, solo by kskill). One slot per person; reservations expire after 10 min; unclaimed loads auto-release after 15 min; relay pickup needs booking-time opt-in by the owner, a 10+ min delay, and the next in line; fairness-debt credit is capped at +15 min and never overrides a reservation.');
   return lines.join('\n')+'\n';
 }
 function downloadDisputeReport(){
@@ -1218,7 +1292,7 @@ function storySteps(){
     {id:'cut-blocked',ms:3000,run:()=>{act('start','W3',true,{name:'Mallory',room:'666'});},
      caption:()=>'⛔ Act 2 — fair assignment: Mallory tries to steal W3, reserved for Leo. Blocked, counted, and written into the fairness audit.'},
     {id:'reminders',ms:3000,run:()=>{state.offset=(state.offset||0)+5*MIN;tick();},
-     caption:()=>'⏩ Five minutes pass. W1 and D1 finish, pickup reminders fire, and Zoe is now 12 minutes late — her warning turns red.'},
+     caption:()=>'⏩ Five minutes pass. W1 and D1 finish, reminders fire, and Zoe is 12 minutes late — she opted in at booking, so a relay pickup is offered to Jo, next in line for a dryer.'},
     {id:'assign-dryer',ms:3200,run:()=>{
        act('pickup','D3',true);
        const d3=state.machines.find(m=>m.id==='D3');
@@ -1301,7 +1375,7 @@ function init(){
   $('need').addEventListener('change',render);
   $('reserveBtn').onclick=()=>{if(storyRunning)return toast('🎬 Demo story playing');
     const name=requireName();if(!name)return;
-    const r=reserveMachine(name,$('room').value.trim(),cycle(),need());
+    const r=reserveMachine(name,$('room').value.trim(),cycle(),need(),{relayOk:$('relayOk')?$('relayOk').checked:false});
     if(r==='invalid')return toast('Enter your name first 🙂');
     if(r==='duplicate')return toast('You already have a slot (queued or reserved) — one per person 🙂');
     if(r==='none')return toast('No matching machine free — Join waitlist gets you an ETA instead');
@@ -1311,7 +1385,7 @@ function init(){
   };
   $('joinBtn').onclick=()=>{if(storyRunning)return toast('🎬 Demo story playing');
     const name=requireName();if(!name)return;
-    const assigned=joinQueue(name,$('room').value.trim(),cycle(),need());
+    const assigned=joinQueue(name,$('room').value.trim(),cycle(),need(),{relayOk:$('relayOk')?$('relayOk').checked:false});
     if(assigned==='invalid')return toast('Enter your name first 🙂');
     if(assigned==='duplicate')return toast('You already have a slot (queued or reserved) — one per person 🙂');
     if(!assigned){
@@ -1371,6 +1445,6 @@ if(typeof module!=='undefined'&&module.exports){
     storySteps,fairnessTimeline,laundryAdvice,SCENARIOS,scenarioState,applyScenario,
     runFairnessTrial,trialReportHTML,fairnessLedger,debtFor,priorityCredit,
     recordWait,recordCompletion,recordNoShow,recordUse,buildDisputeReport,
-    reportFilename,downloadDisputeReport,copyDisputeReport,
+    reportFilename,downloadDisputeReport,copyDisputeReport,relayState,relayCandidate,RELAY_AFTER_MIN,
     getState:()=>state,setState:s=>{state=migrate(s);}};
 }
