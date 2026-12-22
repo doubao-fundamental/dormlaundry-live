@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DormLaundry Live — Cosmo Hacks 2026 (College/University)</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--card2:#273549;--text:#e2e8f0;--muted:#94a3b8;--accent:#38bdf8;--green:#34d399;--amber:#fbbf24;--red:#f87171;--radius:14px}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:linear-gradient(160deg,#0f172a,#164e63);color:var(--text);min-height:100vh;padding:24px 16px 48px}
+.wrap{max-width:1080px;margin:0 auto}
+header{text-align:center;margin-bottom:20px}
+.badge{display:inline-block;background:rgba(56,189,248,.15);color:var(--accent);border:1px solid rgba(56,189,248,.4);padding:4px 12px;border-radius:999px;font-size:13px;margin-bottom:10px}
+h1{font-size:clamp(28px,5vw,44px);letter-spacing:-.5px}
+.sub{color:var(--muted);margin-top:8px;max-width:640px;margin-inline:auto;line-height:1.5}
+#stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin:14px 0 20px}
+.stat{background:var(--card);border-radius:var(--radius);padding:16px;text-align:center}
+.stat b{display:block;font-size:26px;color:var(--accent)}
+.stat small{display:block;margin-top:4px;line-height:1.35}
+.stat span{color:var(--muted);font-size:13px}
+.panel{background:var(--card);border-radius:var(--radius);padding:18px;margin-bottom:16px}
+.panel h2{font-size:18px;margin-bottom:12px}
+.row{display:flex;flex-wrap:wrap;gap:10px}
+input,select{background:var(--card2);border:1px solid #3b4c63;color:var(--text);border-radius:10px;padding:10px 12px;font-size:15px;flex:1;min-width:130px}
+button{background:var(--accent);color:#082f49;border:0;border-radius:10px;padding:10px 16px;font-weight:600;cursor:pointer;font-size:14px}
+button:hover{filter:brightness(1.1)}
+button:disabled{opacity:.55;cursor:wait;filter:none}
+input.invalid{border-color:var(--red);box-shadow:0 0 0 2px rgba(248,113,113,.35)}
+button.ghost{background:transparent;color:var(--accent);border:1px solid var(--accent)}
+button.ghost.active{background:var(--accent);color:#082f49}
+button.small{padding:6px 10px;font-size:13px}
+#machines{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+.machine{background:var(--card2);border-radius:var(--radius);padding:16px;border-left:5px solid var(--muted)}
+.machine.available{border-color:var(--green)}.machine.running{border-color:var(--accent)}
+.machine.reserved{border-color:var(--amber)}.machine.broken{border-color:var(--red);opacity:.75}
+.machine h3{font-size:16px;display:flex;justify-content:space-between}
+.pill{font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.12);text-transform:uppercase;letter-spacing:.5px}
+.machine p{color:var(--muted);font-size:14px;margin:8px 0;min-height:20px}
+.count{font-variant-numeric:tabular-nums;font-size:20px;color:var(--text)}
+.machine .row{gap:6px}.mid{font-size:20px;font-weight:700}.type,.status,.who{color:var(--muted);text-transform:capitalize;font-size:13px;margin:2px 0}.cd{display:block;font-size:22px;font-variant-numeric:tabular-nums;margin:6px 0}.acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}.acts button{padding:6px 10px;font-size:13px}
+ul{list-style:none}
+li{padding:8px 0;border-bottom:1px solid #334155;display:flex;justify-content:space-between;gap:10px;font-size:14px}
+li:last-child{border:0}
+.muted{color:var(--muted)}
+#toasts{position:fixed;bottom:18px;right:18px;display:flex;flex-direction:column;gap:8px;z-index:9}
+.toast{max-width:calc(100vw - 36px);background:#082f49;color:#e0f2fe;border:1px solid var(--accent);padding:12px 16px;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.4);font-size:14px}
+footer{text-align:center;color:var(--muted);font-size:13px;margin-top:24px;line-height:1.6}
+
+.machine.done{border-color:var(--amber);background:#3a2f14}
+.pickup{margin:8px 0;padding:8px 10px;border-radius:8px;background:rgba(251,191,36,.14);font-size:13px;line-height:1.45}
+.pickup.level1{background:rgba(251,146,60,.22)}
+.pickup.level2{background:rgba(248,113,113,.25);font-weight:600}
+#storyBar{background:#082f49;border:1px solid var(--accent);border-radius:var(--radius);padding:16px 18px;font-size:17px;line-height:1.55;margin-bottom:16px;text-align:center}
+.heat-row{display:grid;grid-template-columns:38px repeat(16,1fr);gap:3px;align-items:center;margin-bottom:3px}
+.heat-head span{font-size:10px;color:var(--muted);text-align:center}
+.heat-day{font-size:12px;color:var(--muted)}
+.heat-day.today{color:var(--accent);font-weight:700}
+.heat-cell{height:18px;border-radius:4px;display:block}
+.heat-cell.now{outline:2px solid #fff;outline-offset:1px}
+#bestTime{margin-top:12px;line-height:1.55}
+.advice{border:1px solid var(--accent);border-radius:var(--radius);padding:14px 16px;margin-bottom:14px;line-height:1.55;font-size:16px}
+.advice-go-now{border-color:var(--green);background:rgba(52,211,153,.12)}
+.advice-join-queue{border-color:var(--amber);background:rgba(251,191,36,.10)}
+.advice-wait,.advice-avoid{border-color:var(--red);background:rgba(248,113,113,.10)}
+#fairnessTimeline li{border-left:3px solid #334155;padding-left:10px}
+#fairnessTimeline li.tl-blocked{border-left-color:var(--red)}
+#fairnessTimeline li.tl-assigned{border-left-color:var(--green)}
+#fairnessTimeline li.tl-waiting{border-left-color:var(--amber)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#roomStatus{font-size:16px;font-weight:600;text-align:center;margin-top:14px;line-height:1.5}
+#storyBtn{font-size:16px;padding:13px 22px;margin-top:14px;border-radius:999px}
+#formHint{margin-top:10px;line-height:1.5}
+#clockNote{margin-top:10px}
+.heat-legend{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12px;color:var(--muted)}
+.heat-legend .bar{flex:0 0 140px;height:10px;border-radius:5px;background:linear-gradient(90deg,hsl(210 85% 72%),hsl(115 85% 51%),hsl(20 85% 30%))}
+@media (max-width:560px){
+  body{padding:16px 10px 40px}
+  .panel{padding:14px}
+  #stats{grid-template-columns:repeat(3,1fr)}
+  .stat{padding:12px 6px}.stat b{font-size:21px}.stat span{font-size:12px}
+  .row button{flex:1}
+  .heat-row{grid-template-columns:30px repeat(16,1fr);gap:2px}
+  .heat-head span{font-size:9px}
+  li{flex-wrap:wrap}
+  #storyBar{font-size:16px}
+}
+@media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <span class="badge">Cosmo Hacks 2026 · College/University Division</span>
+  <h1>🧺 DormLaundry Live</h1>
+  <p class="sub">No more carrying a laundry basket down three floors to find every machine taken.
+  See live machine status, join a fair queue with a real ETA, get nagged before you forget your clothes, and dodge the 8 PM rush — right from your dorm room.</p>
+  <p id="roomStatus" aria-live="polite"></p>
+  <button id="storyBtn">▶ Play the 30-second story</button>
+</header>
+
+<section id="stats" aria-label="Laundry room stats"></section>
+
+<section class="panel">
+  <h2>Reserve or join the queue</h2>
+  <div class="row">
+    <input id="name" placeholder="Your name (e.g. Alex)" autocomplete="name" maxlength="24" aria-label="Your name">
+    <input id="room" placeholder="Dorm room (optional, e.g. 4B-12)" maxlength="12" aria-label="Dorm room">
+    <select id="need" aria-label="Machine type needed">
+      <option value="washer">I need a washer</option>
+      <option value="dryer">I need a dryer</option>
+      <option value="either" selected>Either — first available</option>
+    </select>
+    <select id="cycle" aria-label="Cycle length">
+      <option value="30">30 min cycle</option>
+      <option value="45" selected>45 min cycle</option>
+      <option value="60">60 min cycle</option>
+    </select>
+    <button id="reserveBtn">Reserve a machine</button>
+    <button id="joinBtn" class="ghost">Join waitlist</button>
+  </div>
+  <p id="formHint" class="muted" aria-live="polite"></p>
+  <p class="muted" style="margin-top:8px;line-height:1.5;font-size:13px">🔒 No account, no payment, no tracking: your name (initials are fine) and optional room stay in this browser's local storage only. Notifications, if you enable them, only fire for the name typed above.</p>
+  <div class="row" style="margin-top:10px">
+    <button id="demoBtn" class="ghost small">⏩ Demo: skip 5 minutes</button>
+    <button id="resetBtn" class="ghost small">Reset demo data</button>
+    <button id="notifyBtn" class="ghost small">🔔 Notify me when ready</button>
+  </div>
+  <div class="row" style="margin-top:10px;align-items:center">
+    <span class="muted" style="font-size:13px">Judge scenarios (one click, replaces room state):</span>
+    <button class="ghost small" data-scenario="full-house" aria-pressed="false">🔴 Full house</button>
+    <button class="ghost small" data-scenario="free-machine" aria-pressed="false">🟢 Machine free</button>
+    <button class="ghost small" data-scenario="many-broken" aria-pressed="false">🔧 Mostly broken</button>
+  </div>
+  <p class="muted" style="margin-top:8px;line-height:1.5;font-size:13px">Each scenario lands on a different advice verdict by the heatmap — join the queue from your room, go now, or wait. In Mostly broken, reporting the last running machine broken flips it to do-not-come-down.</p>
+  <p id="clockNote" class="muted" hidden></p>
+</section>
+
+<div id="storyBar" aria-live="polite" hidden></div>
+
+<section class="panel">
+  <h2>Machines</h2>
+  <p class="muted" style="margin-bottom:10px;line-height:1.55">Status here is <b>self-reported on this device</b>, not sensor-verified — if a machine disagrees with this page, believe the machine and tap Report broken / Mark repaired so the queue ETAs stay honest.</p>
+  <div id="machines"></div>
+</section>
+
+<section class="panel">
+  <h2>Waitlist — the fair queue</h2>
+  <p class="muted" style="margin-bottom:10px;line-height:1.55">First-come, first-served <b>per machine type</b>: a freed dryer goes to the
+  first person who needs a dryer, and nobody waiting for a washer loses their place to a machine they cannot use.
+  Reservations expire after 10 minutes, finished loads nag their owner to pick up, and unclaimed clothes
+  auto-release after 15 minutes — so the queue always keeps moving. Auto-release only frees the slot in this system; follow your hall's policy before ever moving someone else's clothes.</p>
+  <ul id="waitlist"></ul>
+</section>
+
+<section class="panel" id="fairnessPanel">
+  <h2>⚖️ Fairness audit — is the queue actually working?</h2>
+  <p class="muted" style="margin-bottom:10px;line-height:1.55">Counted live on this device as the room runs:
+  every queue assignment, no-show expiry, forgotten-load release and blocked queue-cut.
+  Fairness you can audit, not just trust.</p>
+  <div id="fairness" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px"></div>
+  <p id="fairnessVerdict" style="margin-top:12px;line-height:1.55"></p>
+  <h3 style="margin:16px 0 6px;font-size:15px">Fairness timeline — the story so far</h3>
+  <p class="muted" style="margin-bottom:8px;line-height:1.55">Oldest first: who joined, who tried to cut and was blocked, who got assigned after waiting how long — and who is still waiting right now.</p>
+  <ul id="fairnessTimeline"></ul>
+</section>
+
+<section class="panel">
+  <h2>🤝 Laundry buddies</h2>
+  <ul id="buddies"></ul>
+</section>
+
+<section class="panel">
+  <h2>📊 When is it busy? Peak-demand heatmap</h2>
+  <p class="muted" style="margin-bottom:10px;line-height:1.55">Covers 6 AM–9 PM. Seeded from typical dorm patterns (evening peak, weekend-morning peak) — labelled as a prior, not measured data, and not a promise a machine is free right now. Real starts on this device are layered on top: <b id="heatRecorded">0</b> recorded so far.</p>
+  <p id="laundryAdvice" class="advice" aria-live="polite"></p>
+  <div id="heatmap" role="img" aria-label="Heatmap of laundry room demand by day and hour"></div>
+  <div class="heat-legend"><span>Less busy</span><span class="bar"></span><span>More busy</span><span>· white outline = right now</span></div>
+  <p id="bestTime"></p>
+</section>
+
+<section class="panel">
+  <h2>Recent activity</h2>
+  <ul id="log"></ul>
+</section>
+
+<footer>
+  Built during Cosmo Hacks 2026 (Dec 19, 2026 – Jan 18, 2027) · College/University division · Solo entry by kskill<br>
+  AI disclosure: code drafted with DeepSeek (via MegaSeek), reviewed and tested by the author.
+</footer>
+</div>
+<div id="toasts" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>

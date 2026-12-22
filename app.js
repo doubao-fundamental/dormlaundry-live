@@ -1,0 +1,978 @@
+// DormLaundry Live — Cosmo Hacks 2026 (College/University), solo by kskill
+// Core logic drafted with DeepSeek (deepseek-v4.1-flash via MegaSeek),
+// reviewed, patched and tested by the author. Vanilla JS, no dependencies.
+const KEY='dormlaundry.v1', MIN=60000;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=ms=>{ms=Math.max(0,ms);const s=Math.ceil(ms/1000);return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');};
+const ago=ms=>{const m=Math.floor(ms/MIN);return m<1?'just now':m===1?'1 min ago':m+' min ago';};
+
+/* Queue position explained by type: a washer waiter behind a dryer waiter
+   is still next for a washer. Drafted with DeepSeek, reviewed/adapted. */
+const ord=n=>{const m=n%100;return n+(m>10&&m<14?'th':['th','st','nd','rd'][n%10]||'th');};
+function queueWhy(waitlist,i){
+  const mine=waitlist[i].need;
+  const ahead=waitlist.slice(0,i).filter(e=>mine==='either'||e.need===mine||e.need==='either').length;
+  const noun=mine==='either'?'either machine':'a '+mine;
+  if(!ahead)return `Next in line for ${noun}`;
+  return `${ord(ahead+1)} for ${noun} — ${ahead} ${ahead===1?'person':'people'} ahead of you${mine==='either'?'':` for ${mine}s`}, first-come first-served`;
+}
+function etaText(eta){
+  if(eta===null||eta===undefined)return 'no matching machine working';
+  if(eta<=0)return '⏳ est. wait: any moment';
+  return `⏳ est. wait ~${eta} min`;
+}
+function nextFreeMin(machines){
+  if(machines.some(m=>m.status==='available'))return 0;
+  const times=machines.map(m=>m.status==='done'&&m.doneAt?Math.min(m.doneAt+15*MIN,now()+5*MIN)
+    :m.status==='reserved'?now()+(m.cycle||30)*MIN
+    :m.status==='running'&&m.endsAt?m.endsAt:Infinity).filter(Number.isFinite);
+  if(!times.length)return null;
+  return Math.max(1,Math.ceil((Math.min(...times)-now())/MIN));
+}
+function roomStatus(st){
+  const free=st.machines.filter(m=>m.status==='available').length,q=st.waitlist.length;
+  if(free)return `🟢 ${free} machine${free===1?'':'s'} free now${q?` · ${q} waiting`:''} — grab one below`;
+  const n=nextFreeMin(st.machines);
+  if(n===null)return '🔴 No working machines right now — report/repair below';
+  return `🔴 Full house${q?` · ${q} waiting`:''} · next machine frees in ~${n} min — join the fair queue from your room`;
+}
+const HAS_DOM=typeof document!=='undefined'&&typeof localStorage!=='undefined';
+let state=HAS_DOM?load():seed();
+let storyRunning=false, heatCache='', currentScenario=null;
+
+function defaultStats(){return{assignments:0,expiries:0,autoReleases:0,cutsBlocked:0,pickups:0,totalWaitMin:0,waits:0,buddyMatches:0};}
+function ensureStats(s){s.stats={...defaultStats(),...(s.stats||{})};return s;}
+function fairnessSummary(stats){
+  const st={...defaultStats(),...(stats||{})};
+  return[
+    ['Assigned from queue',String(st.assignments),'machines handed to the queue head, by type'],
+    ['Avg queue wait',st.waits?Math.round(st.totalWaitMin/st.waits)+' min':'—','join → assigned, measured live'],
+    ['No-show expiries',String(st.expiries),'reservations returned after 10 min'],
+    ['Forgotten loads auto-released',String(st.autoReleases),'clothes moved to lost & found at 15 min'],
+    ['Queue-cuts blocked',String(st.cutsBlocked),'reserve/start attempts refused'],
+    ['Buddy matches',String(st.buddyMatches),'washer+dryer hand-offs paired']
+  ];
+}
+function fairnessVerdict(stats){
+  const st={...defaultStats(),...(stats||{})};
+  const events=st.assignments+st.expiries+st.autoReleases+st.cutsBlocked+st.buddyMatches+st.pickups;
+  if(!events)return 'Nothing counted yet — join the queue, or play the story above and watch these numbers move.';
+  return `${st.assignments} assignment${st.assignments===1?'':'s'} served in queue order · ${st.cutsBlocked} queue-cut${st.cutsBlocked===1?'':'s'} refused · ${st.pickups} pickup${st.pickups===1?'':'s'} completed. Every number above is counted from real actions on this device.`;
+}
+/* Fairness timeline: the audit as a story. Log events classified and
+   ordered oldest-first (who was blocked, who got assigned after waiting
+   how long), then everyone still waiting with their live wait so far.
+   Drafted with DeepSeek (MegaSeek), reviewed and adapted. */
+const TIMELINE_ICONS={blocked:'⛔',assigned:'🎉',joined:'🧺',pickup:'✅',expired:'⌛',
+  'auto-release':'🧦',buddy:'🤝',finished:'🔔',started:'▶️',left:'👋',broken:'🔧',waiting:'⏳',other:'•'};
+function timelineKind(msg){
+  if(/blocked/.test(msg))return 'blocked';
+  if(/auto-assigned/.test(msg))return 'assigned';
+  if(/unclaimed|lost & found/.test(msg))return 'auto-release';
+  if(/reservation expired/.test(msg))return 'expired';
+  if(/picked up/.test(msg))return 'pickup';
+  if(/joined the waitlist/.test(msg))return 'joined';
+  if(/matched as laundry buddies/.test(msg))return 'buddy';
+  if(/finished/.test(msg))return 'finished';
+  if(/left the waitlist/.test(msg))return 'left';
+  if(/out of order|repaired/.test(msg))return 'broken';
+  if(/started|reserved/.test(msg))return 'started';
+  return 'other';
+}
+function fairnessTimeline(log,waitlist,nowMs){
+  const events=(Array.isArray(log)?log:[]).filter(l=>l&&typeof l.msg==='string')
+    .slice(-12).map(l=>{
+      const kind=timelineKind(l.msg);
+      const m=kind==='assigned'?/waited (\d+) min/.exec(l.msg):null;
+      return{t:l.t,kind,icon:TIMELINE_ICONS[kind],text:l.msg,waitMin:m?+m[1]:null};
+    });
+  (Array.isArray(waitlist)?waitlist:[]).forEach((w,i)=>{
+    const waited=Math.max(0,Math.floor((nowMs-(w.joinedAt||nowMs))/MIN));
+    const need=w.need==='either'?'a washer or dryer':'a '+w.need;
+    events.push({t:nowMs,kind:'waiting',icon:TIMELINE_ICONS.waiting,waitMin:waited,
+      text:`${w.name} has waited ${waited} min for ${need} (still in queue, #${i+1})`});
+  });
+  return events;
+}
+/* Browser notifications: opt-in, no-op when unsupported/denied, and only
+   about the person named on this device — an alert for a stranger's load
+   is how laundry apps train users to ignore them. */
+const notifyFor=(me,owner)=>!!String(me||'').trim()&&!!owner&&normName(me)===normName(owner);
+function notify(title,body,forName){
+  if(forName!==undefined&&!(HAS_DOM&&notifyFor(inputVal('name'),forName)))return;
+  try{if(typeof Notification!=='undefined'&&Notification.permission==='granted')new Notification(title,{body});}catch(e){}
+}
+async function requestNotify(){
+  if(typeof Notification==='undefined')return 'unsupported';
+  try{return await Notification.requestPermission();}catch(e){return 'denied';}
+}
+/* Anti-gaming: one queue slot per person. Same normalized name already
+   queued = duplicate, whatever room they type the second time. */
+const normName=s=>String(s||'').trim().toLowerCase();
+function duplicateInQueue(waitlist,name){
+  const n=normName(name);
+  return !!n&&waitlist.some(w=>normName(w.name)===n);
+}
+function seed(){
+  const D=Date.now();
+  const mk=(id,type,status,o={})=>({id,type,status,endsAt:null,doneAt:null,user:'',room:'',...o});
+  return{offset:0,loads:2,history:{},stats:defaultStats(),log:[
+      {t:D-9*MIN,msg:'Zoe started D3'},
+      {t:D-3*MIN,msg:'Sam joined the waitlist (washer)'},
+      {t:D-2*MIN,msg:'Jo joined the waitlist (dryer)'}
+    ],
+    waitlist:[
+      {name:'Sam',room:'412',cycle:30,need:'washer',joinedAt:D-3*MIN},
+      {name:'Jo',room:'208',cycle:30,need:'dryer',joinedAt:D-2*MIN},
+      {name:'Priya',room:'315',cycle:45,need:'either',joinedAt:D-1*MIN}
+    ],
+    machines:[
+      mk('W1','washer','running',{endsAt:D+4*MIN,user:'Ava',room:'203'}),
+      mk('W2','washer','running',{endsAt:D+18*MIN,user:'Ben',room:'117'}),
+      mk('W3','washer','reserved',{endsAt:D+6*MIN,user:'Leo',room:'110'}),
+      mk('W4','washer','broken'),
+      mk('D1','dryer','running',{endsAt:D+2*MIN,user:'Mia',room:'305'}),
+      mk('D2','dryer','running',{endsAt:D+25*MIN,user:'Noah',room:'221'}),
+      mk('D3','dryer','done',{doneAt:D-7*MIN,user:'Zoe',room:'402'}),
+      mk('D4','dryer','broken')
+    ]};
+}
+/* ---------- Judge scenarios: one click per advice branch ---------- */
+// Three room states a judge can load instantly, each landing on a
+// different go/wait verdict: full house -> join the queue from your
+// room, a free unclaimed machine -> go now, most machines broken ->
+// wait (and reporting the last running machine broken flips it to
+// do-not-come-down). Times are relative to load, so the verdict is
+// the same whenever the button is clicked. Scenario states go through
+// the same migrate/queue/advice logic as real state -- no special
+// cases. Loading one replaces the room (like Reset) but keeps the
+// heatmap's recorded-start history.
+const SCENARIOS=[
+  {id:'full-house',label:'🔴 Full house'},
+  {id:'free-machine',label:'🟢 Machine free'},
+  {id:'many-broken',label:'🔧 Mostly broken'}
+];
+function scenarioState(id){
+  const D=Date.now(), s=seed();
+  const by=mid=>s.machines.find(m=>m.id===mid);
+  const clear=m=>{m.endsAt=null;m.doneAt=null;m.user='';m.room='';};
+  if(id==='full-house'){
+    s.log.push({t:D,msg:'Demo scenario loaded: full house, fair queue running'});
+    return s;
+  }
+  if(id==='free-machine'){
+    // W2 free and nobody queued for a washer (Jo needs a dryer), so
+    // the advice can honestly say go now without cutting anyone.
+    Object.assign(by('W2'),{status:'available'});clear(by('W2'));
+    s.waitlist=s.waitlist.filter(w=>w.name==='Jo');
+    s.log=[{t:D-3*MIN,msg:'Jo joined the waitlist (dryer)'},
+           {t:D,msg:'Demo scenario loaded: W2 free, nobody queued for a washer'}];
+    return s;
+  }
+  if(id==='many-broken'){
+    // One washer still running, everything else out of order: joining
+    // means a long wait, so the verdict is wait -- and if that last
+    // machine is reported broken it flips to do-not-come-down.
+    Object.assign(by('W1'),{status:'running',endsAt:D+50*MIN,user:'Ava',room:'203',cycle:45});
+    for(const m of s.machines)if(m.id!=='W1'){
+      m.status='broken';clear(m);m.brokenAt=D-30*MIN;}
+    s.waitlist=[
+      {name:'Sam',room:'412',cycle:30,need:'washer',joinedAt:D-12*MIN},
+      {name:'Priya',room:'315',cycle:45,need:'either',joinedAt:D-6*MIN}
+    ];
+    s.log=[{t:D-30*MIN,msg:'D4 reported out of order (self-reported, unverified)'},
+           {t:D-12*MIN,msg:'Sam joined the waitlist (washer)'},
+           {t:D,msg:'Demo scenario loaded: 7 of 8 machines out of order'}];
+    return s;
+  }
+  return null;
+}
+function applyScenario(id){
+  if(storyRunning){toast('🎬 Demo story playing — sit back!');return false;}
+  const s=scenarioState(id);
+  if(!s)return false;
+  s.history=state.history||{};s.loads=state.loads||0; // keep heatmap history
+  state=migrate(s);currentScenario=id;heatCache='';
+  save();render();
+  const sc=SCENARIOS.find(x=>x.id===id);
+  toast(`${sc?sc.label:id} scenario loaded — check the advice card by the heatmap`);
+  return true;
+}
+const STATUSES=['available','running','reserved','done','broken'];
+const NEEDS=['washer','dryer','either'];
+const clampCycle=c=>{const n=parseInt(c,10);return Number.isFinite(n)?Math.min(120,Math.max(5,n)):30;};
+const cleanName=v=>String(v||'').trim().slice(0,24);
+const cleanRoom=v=>String(v||'').trim().slice(0,12);
+function migrate(s){
+  if(!s||typeof s!=='object')s=seed();
+  s.offset=Number.isFinite(s.offset)?Math.min(7*24*60*MIN,Math.max(0,s.offset)):0;
+  s.loads=Number.isFinite(s.loads)?Math.max(0,Math.floor(s.loads)):0;
+  s.history=(s.history&&typeof s.history==='object')?Object.fromEntries(
+    Object.entries(s.history).filter(([k,v])=>/^\d+-\d+$/.test(k)&&Number.isFinite(v)&&v>0)
+      .map(([k,v])=>[k,Math.floor(v)])):{};
+  s.log=Array.isArray(s.log)?s.log.filter(l=>l&&typeof l.msg==='string'&&Number.isFinite(l.t)).slice(-100):[];
+  ensureStats(s);
+  for(const k in s.stats)if(!Number.isFinite(s.stats[k])||s.stats[k]<0)s.stats[k]=0;
+  s.waitlist=(Array.isArray(s.waitlist)?s.waitlist:[])
+    .filter(w=>w&&cleanName(w.name))
+    .map(w=>({name:cleanName(w.name),room:cleanRoom(w.room),
+      need:NEEDS.includes(w.need)?w.need:'either',
+      joinedAt:Number.isFinite(w.joinedAt)?w.joinedAt:Date.now(),
+      cycle:clampCycle(w.cycle),
+      ...(cleanName(w.buddyWith)?{buddyWith:cleanName(w.buddyWith)}:{})}));
+  const raw=Array.isArray(s.machines)&&s.machines.length?s.machines:seed().machines;
+  s.machines=raw.filter(m=>m&&m.id).map(m=>{
+    const out={doneAt:null,endsAt:null,user:'',room:'',...m};
+    out.id=String(m.id).slice(0,8);
+    out.type=m.type==='dryer'?'dryer':'washer';
+    out.status=STATUSES.includes(m.status)?m.status:'available';
+    out.user=cleanName(m.user);out.room=cleanRoom(m.room);
+    out.endsAt=Number.isFinite(m.endsAt)?m.endsAt:null;
+    out.doneAt=Number.isFinite(m.doneAt)?m.doneAt:null;
+    out.brokenAt=Number.isFinite(m.brokenAt)?m.brokenAt:null;
+    out.remindedLevel=[0,1,2].includes(m.remindedLevel)?m.remindedLevel:0;
+    if(out.cycle!==undefined)out.cycle=clampCycle(out.cycle);
+    // Impossible combos from corrupt/old saves must not wedge the room:
+    // running/reserved with no end time would block forever and make
+    // every ETA a lie, so it falls back to available.
+    if((out.status==='running'||out.status==='reserved')&&!out.endsAt){
+      out.status='available';out.user='';out.room='';}
+    if(out.status==='done'&&!out.doneAt)out.doneAt=Date.now();
+    if(out.status==='available'){out.endsAt=null;out.doneAt=null;out.user='';out.room='';out.brokenAt=null;}
+    return out;
+  });
+  if(!s.machines.length)s.machines=seed().machines;
+  return s;
+}
+function load(){
+  try{const s=JSON.parse(localStorage.getItem(KEY));
+    // A demo state saved yesterday would greet a judge with every timer
+    // long expired; reseed when it is over 3 hours old. Legacy saves
+    // without savedAt are migrated, never wiped.
+    if(s&&Array.isArray(s.machines)&&!(s.savedAt&&Date.now()-s.savedAt>3*60*MIN))return migrate(s);
+  }catch(e){}
+  const s=seed();try{localStorage.setItem(KEY,JSON.stringify(s));}catch(e){}return s;
+}
+function save(){if(!HAS_DOM||storyRunning)return;state.savedAt=Date.now();try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}}
+/* Rebuilding innerHTML every second would steal keyboard focus from
+   buttons; only replace a section when its HTML actually changed, and
+   update countdowns / "x min ago" labels in place. */
+const htmlCache=new WeakMap();
+function setHTML(el,html){if(htmlCache.get(el)!==html){htmlCache.set(el,html);el.innerHTML=html;}}
+function now(){return Date.now()+(state.offset||0);}
+function cycle(){return HAS_DOM?(parseInt($('cycle').value,10)||30):30;}
+function need(){if(!HAS_DOM)return 'either';const el=$('need');return el?el.value:'either';}
+function inputVal(id){return HAS_DOM?($(id).value||'').trim():'';}
+function addLog(msg){state.log.push({t:now(),msg});if(state.log.length>100)state.log.shift();}
+function toast(msg){
+  if(!HAS_DOM)return;
+  const box=$('toasts');if(!box)return;
+  const d=document.createElement('div');d.className='toast';d.textContent=msg;box.appendChild(d);
+  setTimeout(()=>d.remove(),3200);
+}
+
+/* ---------- Fair queue: type-aware FIFO, nobody can cut ---------- */
+// A dryer freeing up goes to the first person who needs a dryer (or either).
+// Someone waiting for a washer never loses their place to a machine they
+// cannot use, and nobody behind them can jump ahead for the same type.
+/* Which available machine should this waiter get? Specific needs are
+   simple. An "either" waiter must not grab the washer a later washer-only
+   waiter needs while a dryer sits idle, so either takes the type with
+   fewer specific-need waiters behind them (tie: more machines free, then
+   list order). FIFO is untouched: the either waiter still goes first.
+   Drafted with DeepSeek, reviewed and adapted by the author. */
+function pickMachineFor(waiter,waitlist,machines){
+  const available=machines.filter(m=>m.status==='available');
+  const firstOf=type=>available.find(m=>m.type===type)||null;
+  if(waiter.need!=='either')return firstOf(waiter.need);
+  const washers=available.filter(m=>m.type==='washer');
+  const dryers=available.filter(m=>m.type==='dryer');
+  if(!washers.length)return dryers[0]||null;
+  if(!dryers.length)return washers[0];
+  const demand=type=>waitlist.filter(w=>w!==waiter&&w.need===type).length;
+  const dw=demand('washer'),dd=demand('dryer');
+  if(dw!==dd)return dw<dd?washers[0]:dryers[0];
+  if(washers.length!==dryers.length)return washers.length>dryers.length?washers[0]:dryers[0];
+  return available[0];
+}
+function promote(){
+  let changed=false, progressed=true;
+  while(progressed){
+    progressed=false;
+    for(let i=0;i<state.waitlist.length;i++){
+      const w=state.waitlist[i];
+      const m=pickMachineFor(w,state.waitlist,state.machines);
+      if(m){
+        state.waitlist.splice(i,1);
+        clearBuddy(w.name); // leaving the queue ends the buddy pairing
+        m.status='reserved';m.user=w.name;m.room=w.room||'';m.doneAt=null;
+        m.endsAt=now()+10*MIN; // 10 min to come down and start
+        m.cycle=w.cycle||30;
+        const waitMin=Math.max(0,Math.round((now()-(w.joinedAt||now()))/MIN));
+        ensureStats(state);state.stats.assignments++;state.stats.waits++;state.stats.totalWaitMin+=waitMin;
+        addLog(`${w.name} auto-assigned to ${m.id} (queue #${i+1}, waited ${waitMin} min)`);
+        toast(`🎉 ${w.name}: ${m.id} is yours — start within 10 min`);
+        notify('DormLaundry Live',`${w.name}: ${m.id} is yours — start within 10 min`,w.name);
+        changed=true;progressed=true;break;
+      }
+    }
+  }
+  return changed;
+}
+// Estimated wait, drafted with DeepSeek and reviewed: simulate the people
+// ahead consuming the earliest matching machines.
+function etaFor(index,list){
+  list=list||state.waitlist;
+  const me=list[index];
+  if(!me)return null;
+  const t=now();
+  // Free-times per type. A reserved machine will most likely be started,
+  // so it frees a cycle from now, not at its no-show expiry. A done
+  // machine frees on pickup (~5 min) or auto-release at 15 min.
+  const free={washer:[],dryer:[]};
+  for(const m of state.machines){
+    if(m.status==='broken')continue;
+    const at=m.status==='available'?t
+      :m.status==='done'?Math.min((m.doneAt??t)+15*MIN,t+5*MIN)
+      :m.status==='reserved'?t+(m.cycle||30)*MIN
+      :(m.endsAt??t);
+    free[m.type].push(at);
+  }
+  const mine=me.need==='either'?[...free.washer,...free.dryer]:free[me.need];
+  if(!mine.length)return null;
+  // People ahead consume the earliest machine of the type they need;
+  // an either waiter ahead consumes whichever frees first.
+  for(let i=0;i<index;i++){
+    const p=list[i];if(!p)continue;
+    let types=p.need==='either'?['washer','dryer']:[p.need];
+    if(p.need==='either'){
+      // Mirror pickMachineFor: either takes the type fewer specific-need
+      // waiters behind them need — simulating them onto the earliest
+      // machine overall would understate a washer waiter's ETA.
+      const behind=list.slice(i+1);
+      const dw=behind.filter(w=>w.need==='washer').length;
+      const dd=behind.filter(w=>w.need==='dryer').length;
+      if(dw!==dd)types=[dw<dd?'washer':'dryer','washer','dryer'].filter((v,k,a)=>a.indexOf(v)===k);
+    }
+    // Preferred (less-demanded) type wins if it has a working machine;
+    // on a demand tie, whichever frees first.
+    let type=null,earliest=Infinity;
+    if(types.length>1&&free[types[0]].length&&list.slice(i+1).some(w=>w.need==='washer'||w.need==='dryer')){
+      type=types[0];earliest=Math.min(...free[type]);
+    }else{
+      for(const ty of types){
+        if(!free[ty].length)continue;
+        const e=Math.min(...free[ty]);
+        if(e<earliest){type=ty;earliest=e;}
+      }
+    }
+    if(type===null)continue;
+    const k=free[type].indexOf(earliest);
+    free[type][k]=Math.max(earliest,t)+(p.cycle||30)*MIN;
+  }
+  const after=me.need==='either'?[...free.washer,...free.dryer]:free[me.need];
+  return Math.max(0,Math.ceil((Math.min(...after)-t)/MIN));
+}
+
+/* ---------- Peak-demand heatmap + best-time recommendation ---------- */
+// Deterministic seeded demand (evening peak, weekend-morning peak, weekday
+// midday dip), drafted with DeepSeek; real starts add on top via history.
+function seededDemand(){
+  return Array.from({length:7},(_,d)=>Array.from({length:16},(_,i)=>{
+    const h=6+i,we=d>=5;
+    const eve=55*Math.exp(-((h-20)**2)/5);
+    const morn=we?35*Math.exp(-((h-9)**2)/2.5):0;
+    const dip=!we&&h>=11&&h<=15?18:0;
+    const noise=6*Math.sin(d*12.9898+h*78.233)*Math.cos(d*4.1414+h*1.618);
+    return Math.max(0,Math.min(100,Math.round(32+eve+morn-dip+noise)));
+  }));
+}
+function demandGrid(){
+  const g=seededDemand();
+  for(const k in state.history){
+    const[day,hour]=k.split('-').map(Number);
+    if(g[day]&&hour>=6&&hour<=21)g[day][hour-6]=Math.min(100,g[day][hour-6]+state.history[k]*8);
+  }
+  return g;
+}
+function bestTimeToday(demand){
+  const d=new Date(now()),day=(d.getDay()+6)%7,start=Math.max(6,d.getHours());
+  if(start>21||!demand[day])return null;
+  let best=null;
+  for(let h=start;h<=21;h++){const v=demand[day][h-6];if(best===null||v<best.demand)best={hour:h,demand:v};}
+  if(!best)return null;
+  return{...best,label:`${best.hour%12||12}:00 ${best.hour<12?'AM':'PM'}`};
+}
+/* Explicit go / wait advice from heatmap prior + live queue state.
+   Drafted with DeepSeek (MegaSeek), reviewed and adapted: a free machine
+   that someone is already queued for is NOT "go now" (that would be
+   cutting), and a full house never recommends coming down — it says
+   join-the-queue-from-your-room or wait a concrete number of minutes. */
+function laundryAdvice({machines,waitlist,demand,nowMs,etaNewJoiner}){
+  machines=machines||[];waitlist=waitlist||[];
+  const working=machines.filter(m=>m.status!=='broken');
+  const claimed=m=>waitlist.some(w=>w.need==='either'||w.need===m.type);
+  const free=machines.filter(m=>m.status==='available'&&!claimed(m));
+  const q=waitlist.length;
+  if(free.length)return{action:'go-now',waitMin:0,
+    headline:`🟢 Go now — ${free[0].id} (${free[0].type}) is free`,
+    detail:`${free.length} machine${free.length===1?'':'s'} free and nobody is queued for ${free.length===1?'it':'them'}${q?` (${q} waiting for the other type)`:''}. Reserve it from here, then head down.`};
+  if(!working.length)return{action:'avoid',waitMin:null,
+    headline:'🔴 Do not come down — no working machines',
+    detail:`Every machine is out of order${q?` and ${q} ${q===1?'person is':'people are'} stuck in the queue`:''}. Check back after a repair.`};
+  const eta=typeof etaNewJoiner==='function'?etaNewJoiner():null;
+  const d=new Date(nowMs),day=(d.getDay()+6)%7,hr=d.getHours();
+  const hasHour=hr>=6&&hr<=21&&demand&&demand[day];
+  const cur=hasHour?demand[day][hr-6]:null;
+  let dropHr=null;
+  if(hasHour)for(let h=hr+1;h<=21;h++)if(demand[day][h-6]<=cur-20){dropHr=h;break;}
+  const round10=x=>Math.max(20,Math.min(120,Math.round(x/10)*10));
+  if(eta!==null&&eta!==undefined&&eta<=20)return{action:'join-queue',waitMin:Math.max(1,Math.round(eta)),
+    headline:`🟡 Join the queue now, stay in your room — est. wait ~${Math.max(1,Math.round(eta))} min`,
+    detail:`Full house (${q} waiting), so do not come down yet. Join from your room and you will be assigned in order${cur!==null?`; demand right now is ${cur}/100`:''}.`};
+  const waitMin=dropHr!==null?round10((dropHr-hr)*60-d.getMinutes())
+    :eta!==null&&eta!==undefined?Math.max(20,Math.min(180,Math.ceil(eta/10)*10)):60;
+  const dropLabel=dropHr!==null?`${dropHr%12||12}:00 ${dropHr<12?'AM':'PM'}`:null;
+  return{action:'wait',waitMin,
+    headline:`⏳ Wait ~${waitMin} min — do not come down yet`,
+    detail:`Full house, ${q} waiting${eta!==null&&eta!==undefined?`, joining now means an est. ~${eta} min in the queue`:''}.${dropHr!==null?` Demand is ${cur}/100 now and drops to ${demand[day][dropHr-6]}/100 around ${dropLabel} — arriving then beats standing in the laundry room.`:cur!==null?` Demand stays high (${cur}/100 now) for the rest of the shown hours.`:' Outside the 6 AM–9 PM heatmap hours, so this is based on the queue alone.'}`};
+}
+function recordStart(){
+  const d=new Date(now()),k=`${(d.getDay()+6)%7}-${d.getHours()}`;
+  state.history[k]=(state.history[k]||0)+1;heatCache='';
+}
+function renderHeat(){
+  const el=$('heatmap');if(!el)return;
+  // Advice refreshes every tick (queue/ETA move minute to minute) even
+  // when the heatmap grid itself is cached.
+  const advEl=$('laundryAdvice');
+  if(advEl){
+    const hypo=[...state.waitlist,{name:'__you__',room:'',cycle:30,need:'either',joinedAt:now()}];
+    const adv=laundryAdvice({machines:state.machines,waitlist:state.waitlist,
+      demand:demandGrid(),nowMs:now(),etaNewJoiner:()=>etaFor(hypo.length-1,hypo)});
+    const html=`<b>${esc(adv.headline)}</b><br><span class="muted">${esc(adv.detail)}</span>`;
+    if(advEl.dataset.html!==html){advEl.dataset.html=html;advEl.innerHTML=html;}
+    advEl.className='advice advice-'+adv.action;
+  }
+  const d=new Date(now()),day=(d.getDay()+6)%7,hour=d.getHours();
+  const cacheKey=day+'-'+hour+'-'+Object.values(state.history).reduce((a,b)=>a+b,0)
+    +'-'+state.machines.filter(m=>m.status==='available').length+'-'+state.waitlist.length;
+  if(cacheKey===heatCache)return;heatCache=cacheKey;
+  const g=demandGrid(),days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+  let html='<div class="heat-row heat-head"><span></span>'+Array.from({length:16},(_,i)=>`<span>${(6+i)%12||12}${6+i<12?'a':'p'}</span>`).join('')+'</div>';
+  for(let r=0;r<7;r++){
+    html+=`<div class="heat-row"><span class="heat-day${r===day?' today':''}">${days[r]}</span>`;
+    for(let c=0;c<16;c++){
+      const v=g[r][c],h=6+c,nowCell=r===day&&h===hour;
+      const bg=`hsl(${210-v*1.9} 85% ${72-v*0.42}%)`;
+      html+=`<span class="heat-cell${nowCell?' now':''}" style="background:${bg}" title="${days[r]} ${h}:00 — demand ${v}/100${nowCell?' (now)':''}"></span>`;
+    }
+    html+='</div>';
+  }
+  el.innerHTML=html;
+  const best=bestTimeToday(g),cur=(hour>=6&&hour<=21)?g[day][hour-6]:null;
+  const freeNow=state.machines.filter(m=>m.status==='available').length;
+  $('bestTime').innerHTML=best
+    ?`💡 Quietest slot left today (6 AM–9 PM shown): <b>${best.label}</b> (demand ${best.demand}/100${cur!==null?`, right now ${cur}/100`:''}). ${best.hour===hour?(freeNow?`That is right now, and ${freeNow} machine${freeNow===1?' is':'s are'} actually free — go!`:'Demand is low right now, but every machine is taken — the queue ETA above is the real number.'):(freeNow?'But a machine is free right now — that beats waiting for the quietest slot.':'That is your quietest window left today.')}`
+    :'💡 It is past 9 PM — outside the hours this heatmap covers. Evenings 7–9 PM are peak; weekday middays are quietest.';
+}
+
+/* ---------- Forgotten clothes: done -> pickup reminders -> auto-release ---------- */
+function pickupState(m){
+  if(m.status!=='done')return null;
+  const elapsedMin=Math.max(0,Math.floor((now()-(m.doneAt??now()))/MIN));
+  return{elapsedMin,level:elapsedMin>=10?2:elapsedMin>=5?1:0};
+}
+
+/* ---------- Laundry buddies: complementary needs + dryer splits ---------- */
+function buddyPairs(waitlist){
+  const used=new Set(),out=[];
+  for(let i=0;i<waitlist.length;i++){
+    if(used.has(i))continue;
+    const a=waitlist[i];
+    if(a.need!=='washer'&&a.need!=='dryer')continue;
+    const want=a.need==='washer'?'dryer':'washer';
+    const j=waitlist.findIndex((b,k)=>!used.has(k)&&b.need===want);
+    if(j>=0){used.add(i);used.add(j);out.push([a,waitlist[j],'washer+dryer']);}
+  }
+  for(let i=0;i<waitlist.length;i++){
+    if(used.has(i)||waitlist[i].need!=='dryer')continue;
+    const j=waitlist.findIndex((b,k)=>k>i&&!used.has(k)&&b.need==='dryer');
+    if(j>=0){used.add(i);used.add(j);out.push([waitlist[i],waitlist[j],'dryer split']);}
+  }
+  return out;
+}
+/* Buddy links are stored on both entries, so every exit path (cancel,
+   promotion, re-match) must clear the partner side too — otherwise the
+   waitlist shows a ghost buddy who already left. */
+function clearBuddy(name){
+  const n=normName(name);
+  for(const w of state.waitlist)if(normName(w.buddyWith)===n)delete w.buddyWith;
+}
+function matchBuddies(a,c){
+  const wa=state.waitlist.find(w=>normName(w.name)===normName(a));
+  const wc=state.waitlist.find(w=>normName(w.name)===normName(c));
+  if(!wa||!wc||wa===wc)return false;
+  clearBuddy(wa.name);clearBuddy(wc.name); // drop any previous partners first
+  wa.buddyWith=wc.name;wc.buddyWith=wa.name;
+  ensureStats(state);state.stats.buddyMatches++;
+  addLog(`${wa.name} and ${wc.name} matched as laundry buddies 🤝`);
+  return true;
+}
+/* Matched pairs first: once two people are matched, the panel must keep
+   showing *their* pair, not whatever greedy pairing would suggest now. */
+function displayPairs(waitlist){
+  const used=new Set(),out=[];
+  for(const w of waitlist){
+    if(used.has(w)||!w.buddyWith)continue;
+    const partner=waitlist.find(x=>x!==w&&normName(x.name)===normName(w.buddyWith)
+      &&normName(x.buddyWith)===normName(w.name));
+    if(partner&&!used.has(partner)){
+      used.add(w);used.add(partner);
+      out.push([w,partner,(w.need==='dryer'&&partner.need==='dryer')?'dryer split':'washer+dryer']);
+    }
+  }
+  return out.concat(buddyPairs(waitlist.filter(w=>!used.has(w))));
+}
+function renderBuddies(){
+  const el=$('buddies');if(!el)return;
+  const pairs=displayPairs(state.waitlist);
+  setHTML(el,pairs.length?pairs.map(([a,b,kind],pi)=>{
+    const why=kind==='dryer split'
+      ?'Both need a dryer — split one load, half the cost each 💸'
+      :'One washes, one dries — hand off back-to-back, no idle machine 🤝';
+    const matched=a.buddyWith===b.name;
+    return `<li><span><b>${esc(a.name)}</b> (${esc(a.need)}) + <b>${esc(b.name)}</b> (${esc(b.need)})<br><small class="muted">${matched?'🤝 Matched — coordinate your hand-off.':why}</small></span>${matched?'<span class="muted">Matched ✓</span>':`<button data-buddy="${pi}">Match</button>`}</li>`;
+  }).join(''):'<li class="empty">No buddy matches in the queue right now — join with a washer/dryer need and we will pair you up.</li>');
+}
+
+function renderFairness(){
+  const el=$('fairness');if(!el)return;
+  ensureStats(state);
+  setHTML(el,fairnessSummary(state.stats)
+    .map(([k,v,hint])=>`<div class="stat"><span>${esc(k)}</span><b>${esc(v)}</b><small class="muted">${esc(hint||'')}</small></div>`).join(''));
+  const verdict=$('fairnessVerdict');
+  if(verdict&&verdict.textContent!==fairnessVerdict(state.stats))verdict.textContent=fairnessVerdict(state.stats);
+  const rec=$('heatRecorded');
+  if(rec)rec.textContent=Object.values(state.history).reduce((a,b)=>a+b,0);
+  const tl=$('fairnessTimeline');
+  if(tl){
+    const events=fairnessTimeline(state.log,state.waitlist,now());
+    setHTML(tl,events.length?events.map(e=>
+      `<li class="tl-${e.kind}"><span>${e.icon} ${esc(e.text)}</span><small class="muted" data-ago="${e.t}">${ago(now()-e.t)}</small></li>`
+    ).join(''):'<li class="empty">No fairness events yet — join the queue or play the 30-second story and the story will be written here.</li>');
+  }
+}
+
+/* ---------- Core tick / render / actions ---------- */
+function tick(){
+  const t=now();let ch=false;
+  for(const m of state.machines){
+    if(m.status==='running'&&m.endsAt&&t>=m.endsAt){
+      m.status='done';m.doneAt=m.endsAt;m.endsAt=null;
+      addLog(`${m.id} finished — ${m.user||'someone'}, come pick up your clothes!`);
+      toast(`🔔 ${m.id} done — ${m.user||''} pick up your clothes`);
+      notify('DormLaundry Live',`${m.id} done — ${m.user||''} pick up your clothes`,m.user);
+      ch=true;
+    }else if(m.status==='reserved'&&m.endsAt&&t>=m.endsAt){
+      ensureStats(state);state.stats.expiries++;
+      addLog(`${m.id} reservation expired (${m.user||'no-show'}) — back to the queue`);
+      m.status='available';m.endsAt=null;m.user='';m.room='';ch=true;
+    }else if(m.status==='done'&&m.doneAt&&t-m.doneAt<15*MIN){
+      const lvl=pickupState(m).level;
+      if(lvl>(m.remindedLevel||0)){
+        m.remindedLevel=lvl;ch=true;
+        notify('DormLaundry Live',`${m.id}: your clothes have waited ${lvl===2?'10':'5'} min — auto-release at 15 min`,m.user);
+      }
+    }
+    if(m.status==='done'&&m.doneAt&&t-m.doneAt>=15*MIN){
+      ensureStats(state);state.stats.autoReleases++;
+      addLog(`${m.id} clothes unclaimed for 15 min — moved to the lost & found shelf, machine freed`);
+      m.status='available';m.doneAt=null;m.user='';m.room='';ch=true;
+    }
+  }
+  if(promote())ch=true;
+  if(ch)save();
+  render();
+}
+function render(){
+  if(!HAS_DOM)return;
+  const s=state,t=now();
+  const cnt=st=>s.machines.filter(m=>m.status===st).length;
+  const chip=(k,v)=>`<div class="stat"><span>${k}</span><b>${v}</b></div>`;
+  const nf=nextFreeMin(s.machines);
+  setHTML($('stats'),[
+    chip('Available',cnt('available')),chip('Running',cnt('running')),
+    chip('Reserved',cnt('reserved')),chip('Awaiting pickup',cnt('done')),
+    chip('Broken',cnt('broken')),chip('In queue',s.waitlist.length),
+    chip('Next machine free',nf===null?'—':nf===0?'now':'~'+nf+' min')
+  ].join(''));
+  const rs=$('roomStatus');
+  if(rs&&rs.textContent!==roomStatus(s))rs.textContent=roomStatus(s);
+  document.querySelectorAll('[data-scenario]').forEach(b=>{
+    const on=b.dataset.scenario===currentScenario;
+    b.classList.toggle('active',on);b.setAttribute('aria-pressed',String(on));
+  });
+  const clock=$('clockNote');
+  if(clock){
+    const off=Math.round((s.offset||0)/MIN);
+    const txt=off>0?`⏩ Demo clock is +${off} min ahead (skip button) — Reset restores real time.`:'';
+    if(clock.textContent!==txt)clock.textContent=txt;
+    clock.hidden=!txt;
+  }
+  // Form hint + primary button follow reality: when nothing matching is
+  // free, Join is the move; when a machine is free, Reserve is.
+  const hint=$('formHint'),nd=need();
+  const freeForNeed=s.machines.filter(m=>m.status==='available'&&(nd==='either'||m.type===nd)).length;
+  if(hint){
+    const txt=freeForNeed
+      ?`✅ ${freeForNeed} ${nd==='either'?'machine':nd}${freeForNeed===1?' is':'s are'} free — Reserve holds one for 10 minutes while you come down.`
+      :`No ${nd==='either'?'machine':nd} free right now — Join waitlist puts you in the fair queue with a live ETA.`;
+    if(hint.textContent!==txt)hint.textContent=txt;
+  }
+  const rb=$('reserveBtn'),jb=$('joinBtn');
+  if(rb&&jb){rb.classList.toggle('ghost',!freeForNeed);jb.classList.toggle('ghost',!!freeForNeed);}
+  const statusLabel=m=>m.status==='done'?'Done · awaiting pickup'
+    :m.status==='available'?'Available — free now'
+    :m.status==='reserved'?`Reserved for ${m.user||'someone'}`
+    :m.status==='broken'?'Out of order'
+    :'Running'+(m.cycle?` · ${m.cycle} min cycle`:'');
+  setHTML($('machines'),s.machines.map(m=>{
+    let cd='',extra='',btns;
+    if((m.status==='running'||m.status==='reserved')&&m.endsAt)
+      cd=`<span class="cd" data-ends="${m.endsAt}">${fmt(m.endsAt-t)}</span><small class="muted">${m.status==='reserved'?'to start before it goes back to the queue':'left in cycle'}</small>`;
+    if(m.status==='done'){
+      const p=pickupState(m);
+      extra=`<div class="pickup level${p.level}">${p.level===2?'🚨':p.level===1?'⏰':'🔔'} Done ${p.elapsedMin} min ago — ${esc(m.user||'owner')}, pick up your clothes!${p.level>=1?' Others are waiting.':''}${p.level===2?' Auto-releases at 15 min.':''}</div>`;
+    }
+    if(m.status==='available')btns=`<button data-act="start" data-id="${m.id}">Start cycle</button><button data-act="break" data-id="${m.id}">Report broken</button>`;
+    else if(m.status==='broken')btns=`<button data-act="repair" data-id="${m.id}">Mark repaired</button>`;
+    else if(m.status==='reserved')btns=`<button data-act="start" data-id="${m.id}">Start cycle</button><button data-act="release" data-id="${m.id}">Release</button>`;
+    else if(m.status==='done')btns=`<button data-act="pickup" data-id="${m.id}">Picked up ✓</button>${m.type==='washer'?`<button data-act="pickupDryer" data-id="${m.id}">Picked up + dryer queue</button>`:''}`;
+    else btns=`<button data-act="finish" data-id="${m.id}">Finish early</button><button data-act="break" data-id="${m.id}">Report broken</button>`;
+    const brokenNote=m.status==='broken'
+      ?`<div class="pickup">🔧 Reported broken${m.brokenAt?` <span data-ago="${m.brokenAt}">${ago(t-m.brokenAt)}</span>`:''} — self-reported, unverified. Works fine? Mark repaired and the queue will use it.</div>`:'';
+    const who=m.user&&m.status!=='reserved'?`<div class="who">${esc(m.user)}${m.room?' · Room '+esc(m.room):''}</div>`
+      :m.status==='reserved'&&m.room?`<div class="who">Room ${esc(m.room)}</div>`:'';
+    return `<div class="machine ${m.status}"><div class="mid">${m.id} <span class="pill">${m.type}</span></div><div class="status">${esc(statusLabel(m))}</div>${cd}${extra}${brokenNote}${who}<div class="acts">${btns}</div></div>`;
+  }).join(''));
+  setHTML($('waitlist'),s.waitlist.length
+    ?s.waitlist.map((w,i)=>{
+        return `<li><span><b>#${i+1} ${esc(w.name)}</b> <small>${esc(w.room?'Room '+w.room+' · ':'')}${esc(w.need)} · ${w.cycle||30}m cycle · joined <span data-ago="${w.joinedAt||t}">${ago(t-(w.joinedAt||t))}</span>${w.buddyWith?' · 🤝 buddy: '+esc(w.buddyWith):''}</small><br><small class="muted">${esc(queueWhy(s.waitlist,i))} · ${esc(etaText(etaFor(i)))}</small></span><button data-wait="${esc(w.name)}" aria-label="Cancel ${esc(w.name)}">Cancel</button></li>`;
+      }).join('')
+    :'<li class="empty">No one waiting — machines are all yours 🎉</li>');
+  renderBuddies();
+  renderHeat();
+  renderFairness();
+  setHTML($('log'),s.log.length
+    ?s.log.slice(-40).reverse().map(l=>`<li><span>${esc(l.msg)}</span><small class="muted" data-ago="${l.t}">${ago(t-l.t)}</small></li>`).join('')
+    :'<li class="empty">Nothing yet — actions in the room will show up here.</li>');
+  // In-place ticking labels: no DOM rebuild, no focus theft.
+  document.querySelectorAll('[data-ends]').forEach(el=>{el.textContent=fmt(+el.dataset.ends-t);});
+  document.querySelectorAll('[data-ago]').forEach(el=>{el.textContent=ago(t-(+el.dataset.ago));});
+}
+
+function act(a,id,force,actor){
+  if(storyRunning&&!force)return toast('🎬 Demo story playing — sit back!');
+  const m=state.machines.find(x=>x.id===id);if(!m)return false;
+  // State-machine guard: every action is only valid from its own state,
+  // so no path (stale button, double click) can free a running machine
+  // or "repair" one out from under its owner.
+  const validFrom={start:['available','reserved'],finish:['running'],pickup:['done'],pickupDryer:['done'],
+    release:['reserved'],break:['available','running','reserved','done'],repair:['broken']};
+  if(!validFrom[a]||!validFrom[a].includes(m.status)){
+    toast(`${m.id} is ${m.status} now — that action no longer applies`);
+    render();return false;
+  }
+  if(a==='start'){
+    if(m.status!=='available'&&m.status!=='reserved')return toast('Not available');
+    const typedName=(actor?String(actor.name||''):inputVal('name')).trim();
+    const typedRoom=(actor?String(actor.room||''):inputVal('room')).trim();
+    let name,room;
+    if(m.status==='reserved'){
+      // A reservation belongs to its owner: typing a different name must
+      // not steal someone else's machine. No name typed = owner starting.
+      if(typedName&&m.user&&normName(typedName)!==normName(m.user)){
+        ensureStats(state);state.stats.cutsBlocked++;
+        addLog(`${typedName} tried to start ${m.id}, reserved for ${m.user} — blocked`);
+        save();render();
+        toast(`${m.id} is reserved for ${m.user} — join the fair queue 🙂`);
+        return false;
+      }
+      name=m.user||typedName;room=m.room||typedRoom;
+    }else{
+      // Available machine, but someone may already be queued for its type
+      // (stale saved state, future code paths): Start must not cut the
+      // queue any more than Reserve can. The head of the queue starting
+      // it themselves is fine — they leave the waitlist.
+      const head=state.waitlist.find(w=>w.need==='either'||w.need===m.type);
+      if(head&&normName(head.name)!==normName(typedName)){
+        ensureStats(state);state.stats.cutsBlocked++;
+        addLog(`${typedName||'Someone'} tried to start ${m.id} ahead of ${head.name} in the queue — blocked`);
+        promote(); // hand it to the person who was actually waiting
+        save();render();
+        toast(`${head.name} is first in line for that — join the waitlist, no cutting 🙂`);
+        return false;
+      }
+      if(head){state.waitlist.splice(state.waitlist.indexOf(head),1);clearBuddy(head.name);}
+      if(!typedName){toast('Enter your name above first — then Start 🙂');if(HAS_DOM)$('name').focus();return false;}
+      name=typedName;room=typedRoom;
+    }
+    m.status='running';m.endsAt=now()+((m.cycle&&m.user===name)?m.cycle:cycle())*MIN;
+    m.user=name||'—';m.room=room;m.doneAt=null;m.remindedLevel=0;m.brokenAt=null;
+    state.loads=(state.loads||0)+1;recordStart();
+    addLog(`${m.id} started${name?' by '+name:''}`);
+    save();render();
+    return true;
+  }else if(a==='finish'){
+    m.status='done';m.doneAt=now();m.endsAt=null;
+    addLog(`${m.id} finished early — ${m.user||'owner'}, pick up your clothes!`);
+  }else if(a==='pickup'||a==='pickupDryer'){
+    ensureStats(state);state.stats.pickups++;
+    const owner=m.user,ownerRoom=m.room;
+    addLog(`${m.id} picked up by ${owner||'owner'} — machine free`);
+    m.status='available';m.doneAt=null;m.user='';m.room='';m.remindedLevel=0;promote();
+    // The wash->dry handoff is where dorm laundry actually stalls: one
+    // tap puts the owner straight into the dryer queue (fairly, at the
+    // back) instead of making them re-join from scratch.
+    if(a==='pickupDryer'&&owner){
+      const r=joinQueue(owner,ownerRoom,45,'dryer');
+      if(r==='duplicate')toast(`${owner} already has a slot — not queued twice 🙂`);
+      else if(!r)toast(`🧺 ${owner} joined the dryer queue — no re-typing, no lost place`);
+    }
+  }else if(a==='release'){
+    // Releasing someone else's reservation is queue sabotage: a typed
+    // name that is not the owner is refused and counted, like Start.
+    const typedName=(actor?String(actor.name||''):inputVal('name')).trim();
+    if(typedName&&m.user&&normName(typedName)!==normName(m.user)){
+      ensureStats(state);state.stats.cutsBlocked++;
+      addLog(`${typedName} tried to release ${m.id}, reserved for ${m.user} — blocked`);
+      save();render();
+      toast(`${m.id} is reserved for ${m.user} — only they can release it 🙂`);
+      return false;
+    }
+    m.status='available';m.endsAt=null;
+    addLog(`${m.id} released by ${m.user||'owner'}`);m.user='';m.room='';promote();
+  }else if(a==='break'){
+    const prev=m.status,reporter=cleanName(actor?actor.name:inputVal('name'));
+    m.status='broken';m.endsAt=null;m.doneAt=null;m.brokenAt=now();
+    addLog(`${m.id} reported out of order${reporter?` by ${reporter}`:''} (self-reported, unverified)${prev==='running'&&m.user?` mid-cycle (${m.user}, collect your clothes)`:prev==='reserved'&&m.user?` — ${m.user}'s reservation is gone, please rejoin the queue`:prev==='done'&&m.user?` with ${m.user}'s clothes inside`:''}`);
+    m.user='';m.room='';m.remindedLevel=0;
+    toast(`🔧 ${m.id} marked out of order — queue ETAs updated, nobody will be sent to it`);
+  }else if(a==='repair'){
+    m.status='available';m.endsAt=null;m.doneAt=null;m.user='';m.room='';m.brokenAt=null;
+    addLog(`${m.id} repaired — back in service`);promote();
+  }
+  save();render();
+  return true;
+}
+function cancel(i){
+  const w=state.waitlist.splice(i,1)[0];
+  if(w){clearBuddy(w.name);addLog(`${w.name} left the waitlist`);toast(`${w.name} left the queue`);}
+  save();render();
+  return !!w;
+}
+function cancelByName(name){
+  const i=state.waitlist.findIndex(w=>normName(w.name)===normName(name));
+  return i<0?false:cancel(i);
+}
+function joinQueue(name,room,cyc,nd){
+  name=cleanName(name);room=cleanRoom(room);cyc=clampCycle(cyc);
+  nd=NEEDS.includes(nd)?nd:'either';
+  if(!name)return 'invalid';
+  if(duplicateInQueue(state.waitlist,name))return 'duplicate';
+  // One slot per person also means: already holding a reservation, you
+  // cannot queue for a second machine at the same time.
+  if(state.machines.some(m=>m.status==='reserved'&&normName(m.user)===normName(name)))return 'duplicate';
+  state.waitlist.push({name,room,cycle:cyc,need:nd,joinedAt:now()});
+  addLog(`${name} joined the waitlist (${nd})`);
+  promote();
+  const assigned=state.machines.find(m=>m.status==='reserved'&&normName(m.user)===normName(name));
+  return assigned?assigned.id:false; // machine id if promoted instantly
+}
+/* Direct reservation, same fairness rules as every other path: one slot
+   per person (queued or already reserved = refused), either-need takes
+   the less-demanded type, and nobody reserves past the queue. */
+function reserveMachine(name,room,cyc,nd){
+  name=cleanName(name);room=cleanRoom(room);cyc=clampCycle(cyc);
+  nd=NEEDS.includes(nd)?nd:'either';
+  if(!name)return 'invalid';
+  if(duplicateInQueue(state.waitlist,name))return 'duplicate';
+  if(state.machines.some(m=>m.status==='reserved'&&normName(m.user)===normName(name)))return 'duplicate';
+  const m=pickMachineFor({name,need:nd},state.waitlist,state.machines);
+  if(!m)return 'none';
+  if(state.waitlist.some(w=>w.need==='either'||w.need===m.type)){
+    ensureStats(state);state.stats.cutsBlocked++;
+    addLog(`${name} tried to reserve ${m.id} ahead of the queue — blocked`);
+    promote(); // hand it to whoever was actually waiting
+    return 'cut';
+  }
+  m.status='reserved';m.user=name;m.room=room;m.cycle=cyc;m.endsAt=now()+10*MIN;m.doneAt=null;
+  addLog(`${name} reserved ${m.id}`);
+  return m.id;
+}
+
+/* ---------- One-click 30-second demo story (judge mode) ---------- */
+// Four acts, each captioned, all run through the real queue engine:
+// 1) queue up, 2) fair assignment (a queue-cut is blocked, machines go
+// to the right person by type), 3) wash finished -> back of the dryer
+// queue, 4) the fairness audit timeline records every bit of it.
+// Steps are data + closures so headless tests can run the exact story
+// judges see and assert it never breaks. Reset = snapshot restore.
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function storySteps(){
+  return[
+    {id:'problem',ms:2800,run:()=>{state=seed();heatCache='';},
+     caption:()=>'🎬 Act 1 — the problem: it is 8 PM, every machine is taken, and Zoe forgot her clothes in dryer D3 seven minutes ago.'},
+    {id:'queue',ms:3000,run:()=>{joinQueue('You','4B-12',30,'washer');},
+     caption:()=>'🧺 You join the fair queue from your room — #4 overall, 3rd in line for a washer, with a real ETA. Nobody can cut. Watch:'},
+    {id:'cut-blocked',ms:3000,run:()=>{act('start','W3',true,{name:'Mallory',room:'666'});},
+     caption:()=>'⛔ Act 2 — fair assignment: Mallory tries to steal W3, reserved for Leo. Blocked, counted, and written into the fairness audit.'},
+    {id:'reminders',ms:3000,run:()=>{state.offset=(state.offset||0)+5*MIN;tick();},
+     caption:()=>'⏩ Five minutes pass. W1 and D1 finish, pickup reminders fire, and Zoe is now 12 minutes late — her warning turns red.'},
+    {id:'assign-dryer',ms:3200,run:()=>{
+       act('pickup','D3',true);
+       const d3=state.machines.find(m=>m.id==='D3');
+       if(d3&&d3.status==='reserved'&&d3.user==='Jo')act('start','D3',true,{name:'Jo',room:'208'});
+     },
+     caption:()=>'🤝 Zoe finally picks up, and D3 goes straight to Jo, first in line for a dryer. Sam, who needs a washer, keeps his place — type-aware fairness.'},
+    {id:'wash-to-dry',ms:3200,run:()=>{act('pickupDryer','W1',true);},
+     caption:()=>'🧺 Act 3 — wash done, dryer next: Ava taps "Picked up + dryer queue" and lands at the back of the queue for a dryer, no re-typing and no cutting. Her washer W1 goes to Sam, head of the washer line.'},
+    {id:'expiry',ms:3200,run:()=>{state.offset=(state.offset||0)+4*MIN;tick();},
+     caption:()=>{
+       const i=state.waitlist.findIndex(w=>w.name==='You');
+       const eta=i>=0?etaFor(i):0;
+       return `🎉 Leo never showed, so his reservation expired and W3 went to Priya, ahead of you. You are now #${i+1}, next for a washer, est. wait ~${eta} min. The queue always moves.`;
+     }},
+    {id:'audit',ms:3400,focus:'fairnessPanel',run:()=>{},
+     caption:()=>'⚖️ Act 4 — the fairness audit timeline below recorded it all: Mallory blocked, Jo/Sam/Priya assigned in order, Ava waiting her turn. And the heatmap advice tells you plainly: go now, join the queue, or wait ~40 min. (Your data returns in a few seconds.)'}
+  ];
+}
+async function playStory(){
+  if(storyRunning)return;storyRunning=true;
+  const snapshot=JSON.stringify(state); // story must not destroy real data
+  const inputs={name:$('name').value,room:$('room').value,need:$('need').value,cycle:$('cycle').value};
+  const bar=$('storyBar'),btn=$('storyBtn');
+  const lockIds=['storyBtn','reserveBtn','joinBtn','demoBtn','resetBtn'];
+  lockIds.forEach(id=>{const el=$(id);if(el)el.disabled=true;});
+  document.querySelectorAll('[data-scenario]').forEach(b=>{b.disabled=true;});
+  btn.textContent='▶ Playing…';
+  const say=async(txt,ms,focusId)=>{
+    bar.hidden=false;bar.textContent=txt;
+    const target=(focusId&&$(focusId))||bar;
+    target.scrollIntoView({behavior:'smooth',block:'center'});
+    await sleep(ms);
+  };
+  try{
+    $('name').value='You';$('room').value='4B-12';$('need').value='washer';$('cycle').value='30';
+    for(const step of storySteps()){
+      step.run();save();render();
+      await say(step.caption(),step.ms,step.focus);
+    }
+  }finally{
+    // Stay locked until the restore actually happens: an action taken in
+    // the gap would otherwise be silently overwritten by the snapshot.
+    btn.textContent='↩️ Restoring your data…';
+    setTimeout(()=>{
+      bar.hidden=true;
+      try{state=migrate(JSON.parse(snapshot));}catch(e){state=seed();}
+      $('name').value=inputs.name;$('room').value=inputs.room;
+      $('need').value=inputs.need;$('cycle').value=inputs.cycle;
+      heatCache='';storyRunning=false;
+      lockIds.forEach(id=>{const el=$(id);if(el)el.disabled=false;});
+      document.querySelectorAll('[data-scenario]').forEach(b=>{b.disabled=false;});
+      btn.textContent='▶ Play the 30-second story';
+      save();render();
+      toast('↩️ Your laundry data restored — the story was just a demo');
+    },5000);
+  }
+}
+
+function init(){
+  $('machines').addEventListener('click',e=>{const b=e.target.closest('button[data-act]');if(b)act(b.dataset.act,b.dataset.id);});
+  $('waitlist').addEventListener('click',e=>{const b=e.target.closest('button[data-wait]');if(!b)return;
+    if(storyRunning)return toast('🎬 Demo story playing — sit back!');cancelByName(b.dataset.wait);});
+  $('buddies').addEventListener('click',e=>{
+    const b=e.target.closest('button[data-buddy]');if(!b)return;
+    if(storyRunning)return toast('🎬 Demo story playing — sit back!');
+    const pair=displayPairs(state.waitlist)[+b.dataset.buddy];if(!pair)return;
+    const[a,c]=[pair[0].name,pair[1].name];
+    if(!matchBuddies(a,c))return;
+    toast(`🤝 ${a} + ${c} matched — coordinate your hand-off!`);
+    save();render();
+  });
+  const requireName=()=>{
+    const name=$('name').value.trim();
+    if(name){$('name').classList.remove('invalid');return name;}
+    $('name').classList.add('invalid');$('name').focus();
+    toast('Enter your name first — the queue needs to know who is who 🙂');
+    return null;
+  };
+  $('name').addEventListener('input',()=>$('name').classList.remove('invalid'));
+  $('need').addEventListener('change',render);
+  $('reserveBtn').onclick=()=>{if(storyRunning)return toast('🎬 Demo story playing');
+    const name=requireName();if(!name)return;
+    const r=reserveMachine(name,$('room').value.trim(),cycle(),need());
+    if(r==='invalid')return toast('Enter your name first 🙂');
+    if(r==='duplicate')return toast('You already have a slot (queued or reserved) — one per person 🙂');
+    if(r==='none')return toast('No matching machine free — Join waitlist gets you an ETA instead');
+    if(r==='cut'){save();render();return toast('Someone is already queued for that — join the waitlist, no cutting 🙂');}
+    toast(`${r} reserved for ${name} — start within 10 min`);
+    save();render();
+  };
+  $('joinBtn').onclick=()=>{if(storyRunning)return toast('🎬 Demo story playing');
+    const name=requireName();if(!name)return;
+    const assigned=joinQueue(name,$('room').value.trim(),cycle(),need());
+    if(assigned==='invalid')return toast('Enter your name first 🙂');
+    if(assigned==='duplicate')return toast('You already have a slot (queued or reserved) — one per person 🙂');
+    if(!assigned){
+      const i=state.waitlist.findIndex(w=>normName(w.name)===normName(name));
+      toast(`✅ You're #${i+1} in the fair queue · ${etaText(etaFor(i))}`);
+    } // instant assignment already toasted by promote(), with the machine id
+    save();render();
+  };
+  $('demoBtn').onclick=()=>{if(storyRunning)return toast('🎬 Demo story playing');
+    state.offset=(state.offset||0)+5*MIN;save();tick();
+    toast(`⏩ Skipped 5 minutes (demo clock +${Math.round(state.offset/MIN)} min)`);};
+  let resetArmed=false,resetTimer=null;
+  $('resetBtn').onclick=()=>{if(storyRunning)return toast('🎬 Demo story playing');
+    if(!resetArmed){ // two-step: one misclick must not wipe the room
+      resetArmed=true;$('resetBtn').textContent='⚠️ Click again to reset';
+      resetTimer=setTimeout(()=>{resetArmed=false;$('resetBtn').textContent='Reset demo data';},3000);
+      return;
+    }
+    clearTimeout(resetTimer);resetArmed=false;$('resetBtn').textContent='Reset demo data';
+    state=seed();currentScenario=null;heatCache='';save();render();toast('Reset to demo data');};
+  $('storyBtn').onclick=playStory;
+  document.querySelectorAll('[data-scenario]').forEach(b=>{
+    b.onclick=()=>applyScenario(b.dataset.scenario);
+  });
+  const nb=$('notifyBtn');
+  const notifyLabel=()=>{
+    if(!nb||typeof Notification==='undefined')return;
+    nb.textContent=Notification.permission==='granted'?'🔔 Notifications on'
+      :Notification.permission==='denied'?'🔔 Notifications blocked — toasts still work'
+      :'🔔 Notify me when ready';
+  };
+  notifyLabel();
+  if(nb)nb.onclick=async()=>{
+    const r=await requestNotify();notifyLabel();
+    toast(r==='granted'?'🔔 Notifications on — we will ping you when your machine is ready'
+      :r==='unsupported'?'This browser does not support notifications'
+      :'Notifications not enabled — toasts still work on this page');
+  };
+  render();
+  setInterval(tick,1000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick();});
+}
+if(HAS_DOM){if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();}
+if(typeof module!=='undefined'&&module.exports){
+  module.exports={seed,migrate,etaFor,buddyPairs,pickupState,seededDemand,
+    demandGrid,bestTimeToday,duplicateInQueue,fairnessSummary,defaultStats,
+    ensureStats,esc,fmt,ago,promote,pickMachineFor,tick,act,joinQueue,cancel,
+    clearBuddy,matchBuddies,normName,queueWhy,etaText,nextFreeMin,roomStatus,
+    fairnessVerdict,reserveMachine,ord,displayPairs,cancelByName,notifyFor,clampCycle,
+    storySteps,fairnessTimeline,laundryAdvice,SCENARIOS,scenarioState,applyScenario,
+    getState:()=>state,setState:s=>{state=migrate(s);}};
+}

@@ -1,0 +1,739 @@
+// Headless logic tests for DormLaundry Live. Run: node test_app.js
+// No DOM, no dependencies — app.js exports its pure/state logic for Node.
+const assert = require('assert');
+const app = require('./app.js');
+const MIN = 60000;
+let passed = 0;
+function t(name, fn) { fn(); passed++; console.log('ok -', name); }
+function fresh(mutate) {
+  const s = app.seed();
+  s.offset = 0;
+  if (mutate) mutate(s);
+  app.setState(s);
+  return app.getState();
+}
+
+t('seed has 8 machines, mixed states, stats', () => {
+  const s = fresh();
+  assert.strictEqual(s.machines.length, 8);
+  assert.ok(s.machines.some(m => m.status === 'done'));
+  assert.strictEqual(s.stats.assignments, 0);
+});
+
+t('migrate fills stats and defaults on old saved state', () => {
+  const old = app.seed(); delete old.stats; delete old.history;
+  const m = app.migrate(old);
+  assert.strictEqual(m.stats.cutsBlocked, 0);
+  assert.deepStrictEqual(m.history, {});
+});
+
+t('promote is type-aware: freed dryer skips washer waiter', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    const d = st.machines.find(m => m.id === 'D1');
+    d.status = 'available';
+  });
+  app.promote();
+  const d1 = s.machines.find(m => m.id === 'D1');
+  assert.strictEqual(d1.status, 'reserved');
+  assert.strictEqual(d1.user, 'Jo');           // first dryer-needer
+  assert.ok(s.waitlist.some(w => w.name === 'Sam')); // washer waiter keeps place
+  assert.strictEqual(s.stats.assignments, 1);
+});
+
+t('promote respects FIFO within a type', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; });
+    st.machines.find(m => m.id === 'W1').status = 'available';
+    st.waitlist = [
+      { name: 'First', room: '1', cycle: 30, need: 'washer', joinedAt: Date.now() - 5 * MIN },
+      { name: 'Second', room: '2', cycle: 30, need: 'washer', joinedAt: Date.now() - 1 * MIN },
+    ];
+  });
+  app.promote();
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').user, 'First');
+  assert.strictEqual(s.stats.waits, 1);
+  assert.ok(s.stats.totalWaitMin >= 4);
+});
+
+t('etaFor simulates people ahead', () => {
+  fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; });
+    const w = st.machines.find(m => m.id === 'W1');
+    w.status = 'running'; w.endsAt = Date.now() + 10 * MIN;
+    st.waitlist = [
+      { name: 'A', room: '', cycle: 30, need: 'washer', joinedAt: Date.now() },
+      { name: 'B', room: '', cycle: 30, need: 'washer', joinedAt: Date.now() },
+    ];
+  });
+  assert.strictEqual(app.etaFor(0), 10);
+  assert.strictEqual(app.etaFor(1), 40); // A takes W1 for 30 after it frees
+});
+
+t('etaFor returns null when no matching machine works', () => {
+  fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; });
+    st.waitlist = [{ name: 'A', room: '', cycle: 30, need: 'dryer', joinedAt: Date.now() }];
+  });
+  assert.strictEqual(app.etaFor(0), null);
+});
+
+t('tick: running -> done, reserved expiry, done auto-release + stats', () => {
+  const s = fresh(st => {
+    st.waitlist = [];
+    const now = Date.now();
+    Object.assign(st.machines.find(m => m.id === 'W1'),
+      { status: 'running', endsAt: now - MIN, user: 'Ava' });
+    Object.assign(st.machines.find(m => m.id === 'W3'),
+      { status: 'reserved', endsAt: now - MIN, user: 'Leo' });
+    Object.assign(st.machines.find(m => m.id === 'D3'),
+      { status: 'done', doneAt: now - 16 * MIN, user: 'Zoe' });
+    st.machines.filter(m => !['W1', 'W3', 'D3'].includes(m.id))
+      .forEach(m => { m.status = 'broken'; m.endsAt = null; m.doneAt = null; });
+  });
+  app.tick();
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').status, 'done');
+  assert.strictEqual(s.machines.find(m => m.id === 'W3').status, 'available');
+  assert.strictEqual(s.machines.find(m => m.id === 'D3').status, 'available');
+  assert.strictEqual(s.stats.expiries, 1);
+  assert.strictEqual(s.stats.autoReleases, 1);
+});
+
+t('pickupState escalates at 5 and 10 minutes', () => {
+  const s = fresh();
+  const d3 = s.machines.find(m => m.id === 'D3'); // done 7 min ago in seed
+  assert.strictEqual(app.pickupState(d3).level, 1);
+  d3.doneAt = Date.now() - 11 * MIN;
+  assert.strictEqual(app.pickupState(d3).level, 2);
+  d3.doneAt = Date.now() - 1 * MIN;
+  assert.strictEqual(app.pickupState(d3).level, 0);
+});
+
+t('duplicate queue entries are blocked (one slot per person)', () => {
+  const s = fresh();
+  assert.strictEqual(app.joinQueue('Sam', '999', 30, 'dryer'), 'duplicate');
+  assert.strictEqual(app.joinQueue(' sam ', '999', 30, 'dryer'), 'duplicate');
+  assert.strictEqual(s.waitlist.filter(w => w.name === 'Sam').length, 1);
+  assert.ok(app.duplicateInQueue(s.waitlist, 'JO'));
+  assert.ok(!app.duplicateInQueue(s.waitlist, 'New Person'));
+});
+
+t('buddyPairs finds washer+dryer and dryer splits', () => {
+  const pairs = app.buddyPairs([
+    { name: 'A', need: 'washer' }, { name: 'B', need: 'dryer' },
+    { name: 'C', need: 'dryer' }, { name: 'D', need: 'dryer' },
+    { name: 'E', need: 'either' },
+  ]);
+  assert.strictEqual(pairs.length, 2);
+  assert.strictEqual(pairs[0][2], 'washer+dryer');
+  assert.strictEqual(pairs[1][2], 'dryer split');
+});
+
+t('heatmap: evening peak beats weekday midday; best time is sane', () => {
+  const g = app.seededDemand();
+  assert.strictEqual(g.length, 7);
+  assert.strictEqual(g[0].length, 16);
+  assert.ok(g[0][20 - 6] > g[0][13 - 6]); // Mon 8pm > Mon 1pm
+  fresh();
+  const best = app.bestTimeToday(app.demandGrid());
+  if (best) assert.ok(best.hour >= 6 && best.hour <= 21);
+});
+
+t('fairnessSummary formats averages and empty state', () => {
+  const rows = Object.fromEntries(app.fairnessSummary(
+    { assignments: 4, waits: 2, totalWaitMin: 30, cutsBlocked: 3 }));
+  assert.strictEqual(rows['Assigned from queue'], '4');
+  assert.strictEqual(rows['Avg queue wait'], '15 min');
+  assert.strictEqual(rows['Queue-cuts blocked'], '3');
+  const empty = Object.fromEntries(app.fairnessSummary({}));
+  assert.strictEqual(empty['Avg queue wait'], '—');
+});
+
+t('esc neutralises HTML in names', () => {
+  assert.strictEqual(app.esc('<img src=x onerror=1>'),
+    '&lt;img src=x onerror=1&gt;');
+  assert.strictEqual(app.esc('a"b\'c'), 'a&quot;b&#39;c');
+});
+
+t('act pickup frees machine and promotes next in queue', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { if (m.id !== 'D3') { m.status = 'broken'; m.endsAt = null; } });
+  });
+  app.act('pickup', 'D3', true);
+  const d3 = s.machines.find(m => m.id === 'D3');
+  assert.strictEqual(d3.status, 'reserved'); // Jo (dryer) promoted onto it
+  assert.strictEqual(d3.user, 'Jo');
+  assert.strictEqual(s.stats.pickups, 1);
+});
+
+t('either waiter takes the less-demanded type, washer waiter still served', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    st.machines.find(m => m.id === 'W1').status = 'available';
+    st.machines.find(m => m.id === 'D1').status = 'available';
+    st.waitlist = [
+      { name: 'Priya', room: '315', cycle: 45, need: 'either', joinedAt: Date.now() - 3 * MIN },
+      { name: 'Sam', room: '412', cycle: 30, need: 'washer', joinedAt: Date.now() - 1 * MIN },
+    ];
+  });
+  app.promote();
+  // Priya (either, ahead in line) takes the dryer nobody else needs;
+  // Sam still gets the washer instead of watching it go to Priya.
+  assert.strictEqual(s.machines.find(m => m.id === 'D1').user, 'Priya');
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').user, 'Sam');
+  assert.strictEqual(s.waitlist.length, 0);
+});
+
+t('pickMachineFor either tie-breaks toward the type with more free machines', () => {
+  const machines = [
+    { id: 'W1', type: 'washer', status: 'available' },
+    { id: 'D1', type: 'dryer', status: 'available' },
+    { id: 'D2', type: 'dryer', status: 'available' },
+  ];
+  const either = { name: 'E', need: 'either' };
+  assert.strictEqual(app.pickMachineFor(either, [either], machines).id, 'D1');
+  assert.strictEqual(app.pickMachineFor({ name: 'W', need: 'washer' }, [], machines).id, 'W1');
+  assert.strictEqual(app.pickMachineFor(either, [either],
+    machines.map(m => ({ ...m, status: 'broken' }))), null);
+});
+
+t('reserved machine cannot be started by someone else', () => {
+  const s = fresh(); // W3 reserved for Leo in the seed
+  assert.strictEqual(app.act('start', 'W3', true, { name: 'Mallory', room: '666' }), false);
+  const w3 = s.machines.find(m => m.id === 'W3');
+  assert.strictEqual(w3.status, 'reserved');
+  assert.strictEqual(w3.user, 'Leo');
+  assert.strictEqual(s.stats.cutsBlocked, 1);
+  // The owner (any casing) can start it.
+  assert.strictEqual(app.act('start', 'W3', true, { name: ' leo ' }), true);
+  assert.strictEqual(w3.status, 'running');
+  assert.strictEqual(w3.user, 'Leo');
+});
+
+t('Start on an available machine cannot cut the queue', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    st.machines.find(m => m.id === 'W1').status = 'available';
+    st.waitlist = [
+      { name: 'Sam', room: '412', cycle: 30, need: 'washer', joinedAt: Date.now() - 2 * MIN },
+    ];
+  });
+  assert.strictEqual(app.act('start', 'W1', true, { name: 'Mallory' }), false);
+  const w1 = s.machines.find(m => m.id === 'W1');
+  assert.strictEqual(w1.status, 'reserved'); // handed to Sam, not Mallory
+  assert.strictEqual(w1.user, 'Sam');
+  assert.strictEqual(s.stats.cutsBlocked, 1);
+});
+
+t('queue head starting an available machine leaves the waitlist', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    st.machines.find(m => m.id === 'W1').status = 'available';
+    st.waitlist = [
+      { name: 'Sam', room: '412', cycle: 30, need: 'washer', joinedAt: Date.now() - 2 * MIN, buddyWith: 'Jo' },
+      { name: 'Jo', room: '208', cycle: 30, need: 'dryer', joinedAt: Date.now() - 1 * MIN, buddyWith: 'Sam' },
+    ];
+  });
+  assert.strictEqual(app.act('start', 'W1', true, { name: 'Sam', room: '412' }), true);
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').status, 'running');
+  assert.ok(!s.waitlist.some(w => w.name === 'Sam'));
+  assert.strictEqual(s.waitlist.find(w => w.name === 'Jo').buddyWith, undefined);
+});
+
+t('cancel and promotion clear the partner buddy link (no ghost buddy)', () => {
+  const s = fresh(st => {
+    st.waitlist = [
+      { name: 'Sam', room: '412', cycle: 30, need: 'washer', joinedAt: Date.now(), buddyWith: 'Jo' },
+      { name: 'Jo', room: '208', cycle: 30, need: 'dryer', joinedAt: Date.now(), buddyWith: 'Sam' },
+    ];
+  });
+  app.cancel(1); // Jo leaves
+  assert.strictEqual(s.waitlist[0].buddyWith, undefined);
+
+  const s2 = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    st.machines.find(m => m.id === 'D1').status = 'available';
+    st.waitlist = [
+      { name: 'Sam', room: '412', cycle: 30, need: 'washer', joinedAt: Date.now(), buddyWith: 'Jo' },
+      { name: 'Jo', room: '208', cycle: 30, need: 'dryer', joinedAt: Date.now(), buddyWith: 'Sam' },
+    ];
+  });
+  app.promote(); // Jo gets D1 and leaves the queue
+  assert.strictEqual(s2.machines.find(m => m.id === 'D1').user, 'Jo');
+  assert.strictEqual(s2.waitlist.find(w => w.name === 'Sam').buddyWith, undefined);
+});
+
+t('re-matching a buddy clears the previous partner', () => {
+  const s = fresh(st => {
+    st.waitlist = [
+      { name: 'A', room: '', cycle: 30, need: 'washer', joinedAt: Date.now() },
+      { name: 'B', room: '', cycle: 30, need: 'dryer', joinedAt: Date.now() },
+      { name: 'C', room: '', cycle: 30, need: 'dryer', joinedAt: Date.now() },
+    ];
+  });
+  assert.ok(app.matchBuddies('A', 'B'));
+  assert.ok(app.matchBuddies('A', 'C'));
+  const by = n => s.waitlist.find(w => w.name === n);
+  assert.strictEqual(by('A').buddyWith, 'C');
+  assert.strictEqual(by('C').buddyWith, 'A');
+  assert.strictEqual(by('B').buddyWith, undefined);
+  assert.strictEqual(s.stats.buddyMatches, 2);
+  assert.ok(!app.matchBuddies('A', 'Nobody'));
+});
+
+t('holding a reservation blocks queueing for a second machine', () => {
+  const s = fresh(); // Leo holds the W3 reservation in the seed
+  assert.strictEqual(app.joinQueue('Leo', '110', 30, 'dryer'), 'duplicate');
+  assert.strictEqual(app.joinQueue(' leo ', '110', 30, 'either'), 'duplicate');
+  assert.ok(!s.waitlist.some(w => w.name.toLowerCase() === 'leo'));
+});
+
+t('queueWhy explains position by machine type, not just overall', () => {
+  const wl = [
+    { name: 'Sam', need: 'washer' }, { name: 'Jo', need: 'dryer' },
+    { name: 'Priya', need: 'either' }, { name: 'You', need: 'washer' },
+  ];
+  assert.strictEqual(app.queueWhy(wl, 0), 'Next in line for a washer');
+  assert.strictEqual(app.queueWhy(wl, 1), 'Next in line for a dryer');
+  // You are #4 overall but only Sam + Priya compete for washers.
+  assert.ok(app.queueWhy(wl, 3).startsWith('3rd for a washer'));
+  assert.ok(app.queueWhy(wl, 2).startsWith('3rd for either machine'));
+  assert.strictEqual(app.ord(11), '11th'); assert.strictEqual(app.ord(21), '21st');
+  assert.strictEqual(app.ord(23), '23rd');
+});
+
+t('etaText and roomStatus read like a product, not a debug print', () => {
+  assert.strictEqual(app.etaText(null), 'no matching machine working');
+  assert.strictEqual(app.etaText(0), '⏳ est. wait: any moment');
+  assert.strictEqual(app.etaText(12), '⏳ est. wait ~12 min');
+  const s = fresh();
+  assert.ok(app.roomStatus(s).startsWith('🔴 Full house'));
+  assert.ok(app.roomStatus(s).includes('3 waiting'));
+  assert.strictEqual(app.nextFreeMin(s.machines), 2); // D1 finishes in 2
+  s.machines[0].status = 'available';
+  assert.strictEqual(app.nextFreeMin(s.machines), 0);
+  assert.ok(app.roomStatus(s).includes('1 machine free now'));
+  s.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.doneAt = null; });
+  assert.strictEqual(app.nextFreeMin(s.machines), null);
+  assert.ok(app.roomStatus(s).includes('No working machines'));
+});
+
+t('reserveMachine: one slot, no cutting, either takes less-demanded type', () => {
+  const s = fresh(); // seed: nothing available, Leo holds W3
+  assert.strictEqual(app.reserveMachine('New', '1', 30, 'washer'), 'none');
+  assert.strictEqual(app.reserveMachine('Leo', '110', 30, 'dryer'), 'duplicate'); // already reserved
+  assert.strictEqual(app.reserveMachine('Sam', '412', 30, 'dryer'), 'duplicate'); // already queued
+  // Free a washer while Sam queues for one: a walk-in reserve is a cut,
+  // and the machine is handed to Sam instead.
+  s.machines.find(m => m.id === 'W1').status = 'available';
+  assert.strictEqual(app.reserveMachine('Mallory', '666', 30, 'washer'), 'cut');
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').user, 'Sam');
+  assert.strictEqual(s.stats.cutsBlocked, 1);
+  // With the queue cleared, an either-need reserve holds one machine —
+  // and a second reserve by the same person is refused.
+  const s2 = fresh(st => {
+    st.waitlist = [];
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    st.machines.find(m => m.id === 'W1').status = 'available';
+    st.machines.find(m => m.id === 'D1').status = 'available';
+  });
+  const got = app.reserveMachine('Alex', '9', 45, 'either');
+  assert.ok(['W1', 'D1'].includes(got));
+  assert.strictEqual(app.reserveMachine('Alex', '9', 45, 'either'), 'duplicate'); // no second machine
+  assert.strictEqual(s2.machines.filter(m => m.user === 'Alex').length, 1);
+});
+
+t('act refuses invalid state transitions (no freeing a running machine)', () => {
+  const s = fresh();
+  assert.strictEqual(app.act('pickup', 'W1', true), false);  // W1 running
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').status, 'running');
+  assert.strictEqual(app.act('release', 'W1', true), false);
+  assert.strictEqual(app.act('repair', 'W1', true), false);  // not broken
+  assert.strictEqual(app.act('finish', 'D3', true), false);  // already done
+  assert.strictEqual(app.act('start', 'D3', true, { name: 'Zoe' }), false); // done, not startable
+  assert.strictEqual(app.act('bogus', 'W1', true), false);
+  assert.strictEqual(app.act('start', 'ZZ', true, { name: 'A' }), false);
+});
+
+t('releasing someone else reservation is blocked and counted', () => {
+  const s = fresh(); // W3 reserved for Leo
+  assert.strictEqual(app.act('release', 'W3', true, { name: 'Mallory' }), false);
+  assert.strictEqual(s.machines.find(m => m.id === 'W3').user, 'Leo');
+  assert.strictEqual(s.stats.cutsBlocked, 1);
+  assert.strictEqual(app.act('release', 'W3', true, { name: 'leo' }), true);
+  // Released washer goes straight to Sam, head of the washer queue.
+  assert.strictEqual(s.machines.find(m => m.id === 'W3').user, 'Sam');
+});
+
+t('break mid-cycle clears the owner and logs collect-your-clothes', () => {
+  const s = fresh();
+  assert.strictEqual(app.act('break', 'W1', true), true); // Ava running
+  const w1 = s.machines.find(m => m.id === 'W1');
+  assert.strictEqual(w1.status, 'broken');
+  assert.strictEqual(w1.user, '');
+  assert.ok(s.log.some(l => l.msg.includes('mid-cycle')));
+  assert.strictEqual(app.act('repair', 'W1', true), true);
+  assert.strictEqual(w1.user, 'Sam'); // repaired washer promoted to queue head
+});
+
+t('starting a free machine requires a name; joinQueue reports instant assignment', () => {
+  const s = fresh(st => {
+    st.waitlist = [];
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    st.machines.find(m => m.id === 'W1').status = 'available';
+  });
+  assert.strictEqual(app.act('start', 'W1', true, { name: '  ' }), false);
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').status, 'available');
+  assert.strictEqual(app.joinQueue('Alex', '9', 30, 'washer'), 'W1'); // promoted instantly
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').user, 'Alex');
+  assert.strictEqual(app.joinQueue('Bea', '8', 30, 'washer'), false); // queued, no machine
+  assert.ok(s.waitlist.some(w => w.name === 'Bea'));
+});
+
+t('etaFor treats a reserved machine as occupied for a cycle, not free at expiry', () => {
+  fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    const w = st.machines.find(m => m.id === 'W1');
+    w.status = 'reserved'; w.user = 'Leo'; w.cycle = 45; w.endsAt = Date.now() + 6 * MIN;
+    st.waitlist = [{ name: 'A', room: '', cycle: 30, need: 'washer', joinedAt: Date.now() }];
+  });
+  assert.strictEqual(app.etaFor(0), 45); // not 6: Leo will start his cycle
+});
+
+t('fairnessVerdict explains empty and active audit panels', () => {
+  assert.ok(app.fairnessVerdict({}).includes('Nothing counted yet'));
+  const v = app.fairnessVerdict({ assignments: 2, cutsBlocked: 1, pickups: 1 });
+  assert.ok(v.includes('2 assignments')); assert.ok(v.includes('1 queue-cut refused'));
+  const rows = app.fairnessSummary({});
+  assert.ok(rows.every(r => r.length === 3 && r[2].length > 0)); // every metric explained
+});
+
+
+
+t('migrate sanitizes corrupt saves instead of wedging the room', () => {
+  const bad = {
+    offset: 'x', loads: -3, history: { '0-20': 2, 'junk': 9, '1-9': 'x' },
+    log: [{ t: 1, msg: 'ok' }, { nope: true }, 'junk'],
+    stats: { assignments: 'many', cutsBlocked: -1 },
+    waitlist: [{ name: '  Sam  ', need: 'bogus', cycle: 9999 }, { name: '' }, null],
+    machines: [
+      { id: 'W1', type: 'washer', status: 'running', endsAt: null, user: 'Ghost' },
+      { id: 'W2', type: 'washer', status: 'teleporting', user: 'Ghost' },
+      { id: 'D1', type: 'dryer', status: 'done', doneAt: null, user: 'Zoe' },
+      { id: 'D2', type: 'dryer', status: 'available', user: 'Ghost', endsAt: 123 },
+      null,
+    ],
+  };
+  const m = app.migrate(JSON.parse(JSON.stringify(bad)));
+  assert.strictEqual(m.offset, 0); assert.strictEqual(m.loads, 0);
+  assert.deepStrictEqual(m.history, { '0-20': 2 });
+  assert.strictEqual(m.log.length, 1);
+  assert.strictEqual(m.stats.assignments, 0); assert.strictEqual(m.stats.cutsBlocked, 0);
+  assert.strictEqual(m.waitlist.length, 1);
+  assert.strictEqual(m.waitlist[0].name, 'Sam');
+  assert.strictEqual(m.waitlist[0].need, 'either');
+  assert.strictEqual(m.waitlist[0].cycle, 120);
+  const by = id => m.machines.find(x => x.id === id);
+  assert.strictEqual(by('W1').status, 'available'); // running w/o end time freed
+  assert.strictEqual(by('W1').user, '');
+  assert.strictEqual(by('W2').status, 'available'); // unknown status
+  assert.strictEqual(by('D1').status, 'done'); assert.ok(by('D1').doneAt > 0);
+  assert.strictEqual(by('D2').user, ''); assert.strictEqual(by('D2').endsAt, null);
+  assert.ok(app.migrate(null).machines.length === 8);
+  assert.ok(app.migrate({ machines: [] }).machines.length === 8);
+});
+
+t('etaFor: either waiter ahead takes less-demanded type, not earliest', () => {
+  fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    const w = st.machines.find(m => m.id === 'W1');
+    w.status = 'running'; w.endsAt = Date.now() + 10 * MIN;   // washer frees first
+    const d = st.machines.find(m => m.id === 'D1');
+    d.status = 'running'; d.endsAt = Date.now() + 20 * MIN;
+    st.waitlist = [
+      { name: 'Priya', room: '', cycle: 30, need: 'either', joinedAt: Date.now() },
+      { name: 'Sam', room: '', cycle: 30, need: 'washer', joinedAt: Date.now() },
+    ];
+  });
+  // Priya (either) must be simulated onto the dryer Sam does not need,
+  // so Sam's ETA is the washer's 10 min, not 10+30.
+  assert.strictEqual(app.etaFor(1), 10);
+  assert.strictEqual(app.etaFor(0), 10);
+});
+
+t('nextFreeMin: reserved machine frees after a cycle, not at expiry', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; });
+    const w = st.machines.find(m => m.id === 'W3');
+    w.status = 'reserved'; w.user = 'Leo'; w.cycle = 45; w.endsAt = Date.now() + 6 * MIN;
+  });
+  assert.strictEqual(app.nextFreeMin(s.machines), 45);
+});
+
+t('notifyFor only alerts the person named on this device', () => {
+  assert.ok(app.notifyFor('Alex', 'alex'));
+  assert.ok(app.notifyFor(' Alex ', 'Alex'));
+  assert.ok(!app.notifyFor('Alex', 'Zoe'));
+  assert.ok(!app.notifyFor('', 'Zoe'));
+  assert.ok(!app.notifyFor('Alex', ''));
+});
+
+t('displayPairs keeps matched pair visible over greedy pairing', () => {
+  const wl = [
+    { name: 'A', need: 'washer', buddyWith: 'C' },
+    { name: 'B', need: 'dryer' },
+    { name: 'C', need: 'dryer', buddyWith: 'A' },
+    { name: 'D', need: 'dryer' },
+  ];
+  const pairs = app.displayPairs(wl);
+  assert.strictEqual(pairs[0][0].name, 'A');
+  assert.strictEqual(pairs[0][1].name, 'C'); // matched, not greedy A+B
+  const names = pairs.flatMap(([a, b]) => [a.name, b.name]);
+  assert.strictEqual(new Set(names).size, names.length); // nobody twice
+});
+
+t('cancelByName removes the named person, not a row index', () => {
+  const s = fresh();
+  assert.ok(app.cancelByName(' jo '));
+  assert.ok(!s.waitlist.some(w => w.name === 'Jo'));
+  assert.ok(s.waitlist.some(w => w.name === 'Sam'));
+  assert.strictEqual(app.cancelByName('Nobody'), false);
+});
+
+t('join/reserve validate at the logic layer', () => {
+  const s = fresh(st => { st.waitlist = []; });
+  assert.strictEqual(app.joinQueue('   ', '1', 30, 'washer'), 'invalid');
+  assert.strictEqual(app.reserveMachine('', '1', 30, 'washer'), 'invalid');
+  assert.strictEqual(s.waitlist.length, 0);
+  app.joinQueue('  LongNamePerson  ', '123456789012345', 9999, 'bogus');
+  const w = s.waitlist.find(x => x.name === 'LongNamePerson');
+  assert.ok(w); assert.strictEqual(w.need, 'either'); assert.strictEqual(w.cycle, 120);
+  assert.ok(w.room.length <= 12);
+});
+
+t('pickupDryer hands washer owner into the dryer queue fairly', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.doneAt = null; });
+    const w = st.machines.find(m => m.id === 'W1');
+    w.status = 'done'; w.doneAt = Date.now() - 2 * MIN; w.user = 'Ava'; w.room = '203';
+    const d = st.machines.find(m => m.id === 'D1');
+    d.status = 'running'; d.endsAt = Date.now() + 20 * MIN; d.user = 'Mia';
+    st.waitlist = [{ name: 'Jo', room: '208', cycle: 30, need: 'dryer', joinedAt: Date.now() - MIN }];
+  });
+  assert.ok(app.act('pickupDryer', 'W1', true));
+  // Ava queues for a dryer BEHIND Jo — the handoff never cuts.
+  assert.deepStrictEqual(s.waitlist.map(w => w.name), ['Jo', 'Ava']);
+  assert.strictEqual(s.waitlist[1].need, 'dryer');
+  assert.strictEqual(s.stats.pickups, 1);
+});
+
+t('break from reserved/done states logs who lost what; repair clears report', () => {
+  const s = fresh(); // W3 reserved for Leo, D3 done with Zoe's clothes
+  assert.ok(app.act('break', 'W3', true, { name: 'Alex' }));
+  const w3 = s.machines.find(m => m.id === 'W3');
+  assert.strictEqual(w3.status, 'broken'); assert.ok(w3.brokenAt > 0);
+  assert.ok(s.log.some(l => l.msg.includes("Leo's reservation is gone")));
+  assert.ok(s.log.some(l => l.msg.includes('unverified')));
+  assert.ok(app.act('break', 'D3', true));
+  assert.ok(s.log.some(l => l.msg.includes("Zoe's clothes inside")));
+  assert.ok(app.act('repair', 'W3', true));
+  assert.strictEqual(w3.brokenAt, null);
+});
+
+t('tick pickup escalation marks reminded level once per threshold', () => {
+  const s = fresh(st => {
+    st.waitlist = [];
+    st.machines.forEach(m => { if (m.id !== 'D3') { m.status = 'broken'; m.endsAt = null; m.doneAt = null; } });
+    const d3 = st.machines.find(m => m.id === 'D3');
+    d3.status = 'done'; d3.doneAt = Date.now() - 6 * MIN; d3.user = 'Zoe'; d3.remindedLevel = 0;
+  });
+  app.tick();
+  assert.strictEqual(s.machines.find(m => m.id === 'D3').remindedLevel, 1);
+  s.machines.find(m => m.id === 'D3').doneAt = Date.now() - 11 * MIN;
+  app.tick();
+  assert.strictEqual(s.machines.find(m => m.id === 'D3').remindedLevel, 2);
+  assert.strictEqual(s.machines.find(m => m.id === 'D3').status, 'done'); // not yet released
+});
+
+
+t('30-second story runs all four acts headless without breaking', () => {
+  fresh();
+  const steps = app.storySteps();
+  const ids = steps.map(s => s.id);
+  // Act 1 queue, Act 2 fair assignment (+ cut blocked), Act 3 wash->dry
+  // tail, Act 4 audit — all present, captions explain each act.
+  for (const id of ['queue', 'cut-blocked', 'assign-dryer', 'wash-to-dry', 'audit'])
+    assert.ok(ids.includes(id), 'missing story step ' + id);
+  const totalMs = steps.reduce((a, s) => a + s.ms, 0) + 5000; // + restore
+  assert.ok(totalMs >= 25000 && totalMs <= 31000, 'story is ~30s, got ' + totalMs);
+  const captions = [];
+  for (const s of steps) { s.run(); captions.push(s.caption()); }
+  assert.ok(captions.join(' ').includes('Act 4'));
+  const s = app.getState();
+  assert.strictEqual(s.stats.cutsBlocked, 1);          // Mallory blocked
+  assert.strictEqual(s.stats.assignments, 3);          // Jo, Sam, Priya in order
+  assert.strictEqual(s.stats.pickups, 2);              // Zoe, Ava
+  assert.strictEqual(s.stats.expiries, 1);             // Leo no-show
+  assert.strictEqual(s.machines.find(m => m.id === 'D3').user, 'Jo');
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').user, 'Sam');
+  assert.strictEqual(s.machines.find(m => m.id === 'W3').user, 'Priya');
+  // Ava's wash finished -> back of the dryer queue; You are next washer.
+  assert.deepStrictEqual(s.waitlist.map(w => w.name + ':' + w.need),
+    ['You:washer', 'Ava:dryer']);
+  const tl = app.fairnessTimeline(s.log, s.waitlist, Date.now() + s.offset);
+  assert.ok(tl.some(e => e.kind === 'blocked' && e.text.includes('Mallory')));
+  assert.ok(tl.some(e => e.kind === 'assigned' && e.text.includes('Jo') && e.waitMin >= 5));
+  assert.ok(tl.some(e => e.kind === 'waiting' && e.text.includes('Ava')));
+});
+
+t('fairnessTimeline classifies events, parses waits, lists still-waiting', () => {
+  const nowMs = Date.now();
+  const log = [
+    { t: nowMs - 20 * MIN, msg: 'Sam joined the waitlist (washer)' },
+    { t: nowMs - 15 * MIN, msg: 'Mallory tried to start W3, reserved for Leo — blocked' },
+    { t: nowMs - 8 * MIN, msg: 'Jo auto-assigned to D3 (queue #2, waited 7 min)' },
+    { t: nowMs - 5 * MIN, msg: 'W3 reservation expired (Leo) — back to the queue' },
+    { t: nowMs - 2 * MIN, msg: 'D3 clothes unclaimed for 15 min — moved to the lost & found shelf, machine freed' },
+  ];
+  const waitlist = [
+    { name: 'Sam', need: 'washer', joinedAt: nowMs - 20 * MIN },
+    { name: 'Ava', need: 'dryer', joinedAt: nowMs - 4 * MIN },
+  ];
+  const tl = app.fairnessTimeline(log, waitlist, nowMs);
+  assert.deepStrictEqual(tl.slice(0, 5).map(e => e.kind),
+    ['joined', 'blocked', 'assigned', 'expired', 'auto-release']);
+  assert.strictEqual(tl[2].waitMin, 7);
+  assert.strictEqual(tl[5].kind, 'waiting');
+  assert.ok(tl[5].text.includes('Sam has waited 20 min'));
+  assert.ok(tl[6].text.includes('Ava has waited 4 min'));
+  assert.ok(tl[6].text.includes('#2'));
+  // Long logs are capped to the last 12 events, waiting entries still shown.
+  const long = Array.from({ length: 30 }, (_, i) =>
+    ({ t: nowMs - (30 - i) * MIN, msg: 'P' + i + ' joined the waitlist (washer)' }));
+  assert.strictEqual(app.fairnessTimeline(long, [], nowMs).length, 12);
+  assert.deepStrictEqual(app.fairnessTimeline([], [], nowMs), []);
+});
+
+t('laundryAdvice: free machine says go now, claimed/full never does', () => {
+  const mon8pm = new Date(2026, 11, 21, 20, 20).getTime(); // Monday 20:20
+  const demand = Array.from({ length: 7 }, () => Array(16).fill(90));
+  demand[0][21 - 6] = 60; // demand drops 30 points at 21:00, i.e. in 40 min
+  const full = [
+    { id: 'W1', type: 'washer', status: 'running' },
+    { id: 'D1', type: 'dryer', status: 'running' },
+  ];
+  // Full house + long ETA -> explicit wait, never "go now".
+  const wait = app.laundryAdvice({ machines: full, waitlist: [{ name: 'A', need: 'washer' }],
+    demand, nowMs: mon8pm, etaNewJoiner: () => 45 });
+  assert.strictEqual(wait.action, 'wait');
+  assert.strictEqual(wait.waitMin, 40);
+  assert.ok(wait.headline.includes('Wait ~40 min'));
+  assert.ok(wait.headline.includes('do not come down'));
+  // Full house + short ETA -> join from your room, still not come down.
+  const join = app.laundryAdvice({ machines: full, waitlist: [],
+    demand, nowMs: mon8pm, etaNewJoiner: () => 12 });
+  assert.strictEqual(join.action, 'join-queue');
+  assert.ok(join.headline.includes('stay in your room'));
+  // Free and unclaimed -> go now, naming the machine.
+  const go = app.laundryAdvice({
+    machines: [{ id: 'W2', type: 'washer', status: 'available' }, ...full],
+    waitlist: [], demand, nowMs: mon8pm, etaNewJoiner: () => 0 });
+  assert.strictEqual(go.action, 'go-now');
+  assert.ok(go.headline.includes('W2'));
+  // Free but someone is queued for that type -> recommending go would be
+  // cutting, so it must not say go-now.
+  const claimed = app.laundryAdvice({
+    machines: [{ id: 'W2', type: 'washer', status: 'available' }, ...full],
+    waitlist: [{ name: 'Sam', need: 'washer' }],
+    demand, nowMs: mon8pm, etaNewJoiner: () => 30 });
+  assert.notStrictEqual(claimed.action, 'go-now');
+});
+
+t('laundryAdvice: all broken says avoid; late night uses queue only', () => {
+  const broken = [{ id: 'W1', type: 'washer', status: 'broken' }];
+  const avoid = app.laundryAdvice({ machines: broken, waitlist: [],
+    demand: app.seededDemand(), nowMs: Date.now(), etaNewJoiner: () => null });
+  assert.strictEqual(avoid.action, 'avoid');
+  assert.ok(avoid.headline.includes('no working machines'));
+  const lateNight = new Date(2026, 11, 21, 23, 30).getTime();
+  const wait = app.laundryAdvice({
+    machines: [{ id: 'W1', type: 'washer', status: 'running' }],
+    waitlist: [{ name: 'A', need: 'washer' }, { name: 'B', need: 'washer' }],
+    demand: app.seededDemand(), nowMs: lateNight, etaNewJoiner: () => 47 });
+  assert.strictEqual(wait.action, 'wait');
+  assert.strictEqual(wait.waitMin, 50); // ETA rounded up to nearest 10
+  assert.ok(wait.detail.includes('Outside the 6 AM'));
+});
+
+t('judge scenarios land on distinct advice branches', () => {
+  const adviceFor = s => {
+    app.setState(s);
+    const st = app.getState();
+    const hypo = [...st.waitlist,
+      { name: '__you__', room: '', cycle: 30, need: 'either', joinedAt: Date.now() }];
+    return app.laundryAdvice({ machines: st.machines, waitlist: st.waitlist,
+      demand: app.demandGrid(), nowMs: Date.now(),
+      etaNewJoiner: () => app.etaFor(hypo.length - 1, hypo) });
+  };
+  assert.deepStrictEqual(app.SCENARIOS.map(s => s.id),
+    ['full-house', 'free-machine', 'many-broken']);
+  // Full house: nobody free, short ETA -> join from your room.
+  const full = adviceFor(app.scenarioState('full-house'));
+  assert.strictEqual(full.action, 'join-queue');
+  assert.ok(full.headline.includes('stay in your room'));
+  // Machine free: W2 free and unclaimed (Jo needs a dryer) -> go now.
+  const free = adviceFor(app.scenarioState('free-machine'));
+  assert.strictEqual(free.action, 'go-now');
+  assert.ok(free.headline.includes('W2'));
+  // Mostly broken: one washer left, long queue -> wait, never go now.
+  const brokenState = app.scenarioState('many-broken');
+  assert.strictEqual(brokenState.machines.filter(m => m.status === 'broken').length, 7);
+  const broken = adviceFor(brokenState);
+  assert.strictEqual(broken.action, 'wait');
+  assert.ok(broken.headline.includes('do not come down'));
+  // Reporting the last running machine broken flips wait -> avoid,
+  // so all four advice branches are reachable from the buttons.
+  app.setState(app.scenarioState('many-broken'));
+  assert.ok(app.act('break', 'W1', true));
+  const s = app.getState();
+  assert.strictEqual(app.laundryAdvice({ machines: s.machines,
+    waitlist: s.waitlist, demand: app.demandGrid(), nowMs: Date.now(),
+    etaNewJoiner: () => null }).action, 'avoid');
+});
+
+t('scenarios keep queue logic intact (no special cases)', () => {
+  // Free-machine: a walk-in can reserve W2 without cutting Jo (dryer),
+  // and one-slot-per-person still applies afterwards.
+  app.setState(app.scenarioState('free-machine'));
+  assert.strictEqual(app.reserveMachine('Alex', '9', 30, 'either'), 'W2');
+  assert.strictEqual(app.reserveMachine('Alex', '9', 30, 'either'), 'duplicate');
+  assert.ok(app.getState().waitlist.some(w => w.name === 'Jo'));
+  // Full-house: joining queues behind Sam/Jo/Priya, duplicates refused.
+  app.setState(app.scenarioState('full-house'));
+  assert.strictEqual(app.joinQueue('You', '4B-12', 30, 'washer'), false);
+  assert.strictEqual(app.getState().waitlist.length, 4);
+  assert.strictEqual(app.joinQueue('Sam', '1', 30, 'washer'), 'duplicate');
+  // Mostly-broken: ETA simulation still runs off the one working washer.
+  app.setState(app.scenarioState('many-broken'));
+  assert.ok(app.etaFor(0) >= 50);
+  assert.strictEqual(app.nextFreeMin(app.getState().machines), 50);
+});
+
+t('applyScenario switches state, keeps heatmap history, rejects unknown', () => {
+  const s = fresh(st => { st.history = { '0-20': 3 }; st.loads = 7; });
+  assert.ok(app.applyScenario('free-machine'));
+  const after = app.getState();
+  assert.deepStrictEqual(after.history, { '0-20': 3 }); // history kept
+  assert.strictEqual(after.loads, 7);
+  assert.strictEqual(after.machines.find(m => m.id === 'W2').status, 'available');
+  assert.ok(app.applyScenario('many-broken'));
+  assert.strictEqual(app.getState().machines.filter(m => m.status === 'broken').length, 7);
+  assert.strictEqual(app.applyScenario('nope'), false);
+  assert.strictEqual(app.scenarioState('nope'), null);
+  // Switching back to full-house restores the seed queue.
+  assert.ok(app.applyScenario('full-house'));
+  assert.deepStrictEqual(app.getState().waitlist.map(w => w.name),
+    ['Sam', 'Jo', 'Priya']);
+});
+
+console.log(`\n${passed} tests passed`);

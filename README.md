@@ -1,0 +1,149 @@
+# DormLaundry Live
+
+**Cosmo Hacks 2026 · College/University Division · Solo entry by kskill**
+
+A dorm laundry room queue and machine reservation tool for college students.
+No more carrying a laundry basket down three floors to find every machine taken —
+and no more queue fights, forgotten clothes, or 8 PM rush-hour roulette.
+
+## Problem
+Shared dorm laundry rooms are a daily friction: students walk down with a full
+basket, find all machines busy, and either wait around or make repeat trips.
+There is no fair queue (whoever hovers wins), finished loads sit forgotten in
+machines for an hour, broken machines are discovered only in person, and
+everyone piles in at 8 PM because nobody knows when it is actually quiet.
+
+## What it does
+- **Live dashboard** of 8 machines (washers + dryers): available / running /
+  reserved / done-awaiting-pickup / out of order, per-second countdowns, a
+  one-line room status ("Full house · 3 waiting · next machine frees in
+  ~2 min") and a next-machine-free stat, so the room reads in seconds.
+  The form hint and primary button follow reality: nothing free → Join is
+  the move; a machine free → Reserve is.
+- **Type-aware fair queue with real ETAs.** First-come, first-served per
+  machine type: a freed dryer goes to the first person who needs a dryer, and
+  nobody waiting for a washer loses their place to a machine they cannot use.
+  Every queue entry shows position, joined time, why they are in that spot
+  (by machine type: "#4 overall, 3rd for a washer"), and an estimated wait
+  simulated per type from machine free-times and the people ahead —
+  a reserved machine counts as occupied for its cycle, not free at expiry.
+  Reserving a machine someone is queued for is blocked — no cutting, period.
+  Starting a machine is guarded the same way: a reservation can only be
+  started or released by its owner, Start on a free machine cannot jump
+  the queue, direct Reserve enforces the same one-slot rule as the queue,
+  and every action is state-machine-checked (no freeing a running machine
+  with a stale button).
+  An "either" waiter takes the machine type fewer people are waiting for,
+  so they never grab the washer a washer-only waiter needs while a dryer
+  sits idle.
+- **Forgotten-clothes flow.** A finished cycle flips to "done — awaiting
+  pickup" with escalating reminders (🔔 → ⏰ at 5 min → 🚨 at 10 min) and
+  auto-releases to the lost & found shelf after 15 minutes, so one forgotten
+  load can never block the room. No-show reservations expire after 10 minutes.
+- **Peak-demand heatmap + best-time recommendation.** A 7-day × 16-hour
+  demand grid (seeded from typical dorm patterns and labelled as a prior,
+  not measured data; real starts on your device are layered on top, with
+  the recorded count shown)
+  with the current hour highlighted, a "quietest slot left today" tip, and
+  an explicit go / wait recommendation that combines the demand prior with
+  the live queue: "Go now — W2 is free", "Join the queue now, stay in your
+  room — est. wait ~18 min", or "Wait ~40 min — do not come down yet" when
+  demand is about to drop. A full house never says come down, and a free
+  machine somebody is already queued for is never recommended to a walk-in.
+- **Laundry buddies.** The queue is scanned for complementary needs
+  (washer + dryer hand-offs) and dryer splits (half the cost each), with
+  one-click matching that persists on both queue entries.
+- **Fairness audit panel + timeline.** Assignments, average queue wait,
+  no-show expiries, forgotten-load auto-releases, blocked queue-cuts and
+  buddy matches are counted live, each metric explained in plain words with
+  a one-line verdict — fairness you can audit, not just trust. Below the
+  metrics, a fairness timeline tells the story oldest-first: who joined,
+  who tried to cut and was blocked, who got assigned after waiting how
+  long, and who is still waiting right now (with their live wait).
+  One slot per person: duplicate queue entries are rejected, and holding
+  a reservation blocks queueing for a second machine.
+- **Notifications.** Opt-in browser notifications when *your* machine is
+  assigned, your load finishes, and again at 5/10 minutes if your clothes
+  are still sitting there — only for the name typed on this device, never
+  for a stranger's load (toasts still work without permission). Returning
+  to the tab re-syncs timers immediately instead of showing stale status.
+- **Wash → dry handoff.** "Picked up + dryer queue" on a finished washer
+  puts its owner straight into the dryer queue, fairly at the back — no
+  re-typing, no cutting, no stalling with a basket of wet clothes.
+- **No account, no payment, no tracking.** Unlike incumbent laundry apps
+  there is no prepaid balance to get stuck, no login/QR/Bluetooth step
+  between you and a machine, and name/room never leave this browser.
+- **▶ Play the 30-second story (judge mode).** A scripted, captioned demo
+  in four acts, run through the real queue engine: 1) you join the fair
+  queue, 2) Mallory's queue-cut is blocked and machines are assigned fairly
+  by type, 3) Ava's wash finishes and she lands at the back of the dryer
+  queue, 4) the fairness audit timeline shows the whole story recorded.
+  Judges get it in half a minute, no narration needed — and your real data
+  (and form inputs) are snapshotted and restored afterwards, controls
+  locked until the restore lands, so the story never destroys anything.
+  The story steps are unit-tested headless, so the demo cannot break.
+- **Judge scenarios.** Three one-click room states — 🔴 Full house,
+  🟢 Machine free, 🔧 Mostly broken — each landing on a different advice
+  verdict (join the queue from your room / go now, W2 is free / wait, do
+  not come down yet; reporting the last running machine broken flips it
+  to do-not-come-down), so every branch is reachable in seconds through
+  the same queue engine, no special cases. Loading one replaces the room
+  state like Reset (heatmap start-history is kept), and the buttons lock
+  while the 30-second story plays.
+- Report broken (from any state, with who/what it displaced logged and
+  the report shown as self-reported/unverified with its age) / mark
+  repaired, activity log with timestamps, toasts,
+  localStorage persistence (old saved state migrates automatically; a demo
+  state over 3 hours old reseeds instead of greeting you with expired
+  timers), two-step reset so one misclick cannot wipe the room, keyboard
+  focus styles (per-second ticking never rebuilds the DOM under your
+  focus), reduced-motion support and a narrow-screen layout.
+
+## Honest limitations
+This is a single-device demo: state lives in `localStorage`, so two phones
+don't share one queue yet, and machine status is self-reported on this
+device — not sensor-verified. The UI says so plainly ("believe the machine")
+instead of presenting stale status as live truth, which is the single most
+common complaint about incumbent dorm-laundry apps. Identity is just a typed
+name, so one-slot-per-person is honour-system against deliberate impersonation
+(two students with the same name also collide). Notifications only fire
+while this page is open in a browser that granted permission. Auto-release
+frees the slot in this system only; it does not authorise moving anyone's
+clothes — hall policy governs that. The heatmap covers 6 AM–9 PM and its
+seeded prior is labelled as such in the UI. The queue engine, ETA simulation
+and fairness rules are the product; a shared backend (or QR check-in per
+machine feeding the same state machine) is the next step.
+
+## Tests
+```bash
+node test_app.js   # 48 headless logic tests, no DOM, no dependencies
+```
+
+## Run it
+Open `index.html` in any modern browser. No build step, no dependencies,
+no network needed. State persists in `localStorage` (key `dormlaundry.v1`);
+use "Reset demo data" (click twice to confirm) to restore the seed state,
+or just press "▶ Play the 30-second story" at the top.
+
+## Tech
+Vanilla HTML/CSS/JavaScript, single page (`index.html` + `app.js`, ~1,100 lines, plus `test_app.js`).
+Built during the Cosmo Hacks build window (Dec 19, 2026 – Jan 18, 2027).
+
+## AI disclosure
+Core JavaScript drafted with DeepSeek (deepseek-v4.1-flash via MegaSeek) over
+multiple iterations, then hardened by the author — queue/ETA simulation, demand model, buddy matching,
+pickup-state logic — then reviewed, patched (reserved-machine start flow,
+done-machine ETA edge case, demo-story consistency) and tested by the author
+(48 headless logic tests in `test_app.js` covering type-aware promotion,
+FIFO order, either-need type balancing, reserved-machine start/release and
+queue-cut guards, direct-reserve one-slot/no-cut rules, invalid state
+transitions, expiry, auto-release, per-type ETA simulation, duplicate-entry
+and second-slot blocking, buddy pairing/cleanup/re-matching, queue-position
+explanations, room status, heatmap shape, fairness summary/verdict, XSS
+escaping, corrupt-save sanitization, either-waiter ETA simulation,
+notification targeting, matched-buddy display, cancel-by-name, wash→dry
+handoff, broken-report logging, pickup-escalation marking, the full
+four-act demo story, fairness-timeline classification and the
+go/wait advice rules, plus a DOM
+smoke test of init/render/click flows).
+Page structure, copy and design by the author with AI assistance.
