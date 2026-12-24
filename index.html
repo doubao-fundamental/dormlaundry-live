@@ -121,7 +121,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
     <button id="joinBtn" class="ghost">Join waitlist</button>
   </div>
   <p id="formHint" class="muted" aria-live="polite"></p>
-  <p class="muted" style="margin-top:8px;line-height:1.5;font-size:13px">🔒 No account, no payment, no tracking: your name (initials are fine) and optional room stay in this browser's local storage only. Notifications, if you enable them, only fire for the name typed above.</p>
+  <p class="muted" style="margin-top:8px;line-height:1.5;font-size:13px">🔒 No account, no payment, no tracking: your name (initials are fine) and optional room stay in this browser's local storage only. Notifications, if you enable them, only fire for the name typed above. Identity is a typed name on this one device (honour system): a blank name means the owner is acting, but typing someone else's name cannot finish, pick up, release or cancel for them — relay pickup is the only exception, and only with the owner's opt-in.</p>
   <div class="row" style="margin-top:10px">
     <button id="demoBtn" class="ghost small">⏩ Demo: skip 5 minutes</button>
     <button id="resetBtn" class="ghost small">Reset demo data</button>
@@ -132,8 +132,9 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
     <button class="ghost small" data-scenario="full-house" aria-pressed="false">🔴 Full house</button>
     <button class="ghost small" data-scenario="free-machine" aria-pressed="false">🟢 Machine free</button>
     <button class="ghost small" data-scenario="many-broken" aria-pressed="false">🔧 Mostly broken</button>
+    <button class="ghost small" id="undoScenarioBtn">↩ Undo scenario</button>
   </div>
-  <p class="muted" style="margin-top:8px;line-height:1.5;font-size:13px">Each scenario lands on a different advice verdict by the heatmap — join the queue from your room, go now, or wait. In Mostly broken, reporting the last running machine broken flips it to do-not-come-down.</p>
+  <p class="muted" style="margin-top:8px;line-height:1.5;font-size:13px">Each scenario lands on a different advice verdict by the heatmap — join the queue from your room, go now, or wait. In Mostly broken, reporting the last running machine broken flips it to do-not-come-down. Undo scenario restores the room you had before.</p>
   <p id="clockNote" class="muted" hidden></p>
 </section>
 
@@ -166,10 +167,10 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
   <ul id="fairnessTimeline"></ul>
   <h3 style="margin:16px 0 6px;font-size:15px">⚖️ Fairness Debt Ledger — who is owed priority?</h3>
   <p class="muted" style="margin-bottom:8px;line-height:1.55">FIFO is fair within one queue, but not across a week. The ledger remembers each person's minutes waited, loads completed and recent use over the last 7 days.
-  Debt = waited − 10 per completed load. Debt of 15+ earns a <b>bounded</b> priority credit on the next join (max +15 min of virtual queue time) — enough to pass people who just arrived, never someone already waiting longer, and never a reservation holder. Every boost is explained in the timeline above.</p>
+  Debt = waited − 10 per completed load − debt spent on applied boosts. Debt of 15+ earns a <b>bounded</b> priority credit on the next join (max +15 min of virtual queue time) — enough to pass people who just arrived, never someone already waiting longer, and never a reservation holder. Spending a boost at assignment consumes the debt that bought it, so the same wait cannot buy priority twice. Every boost is explained in the timeline above.</p>
   <ul id="fairnessLedger"></ul>
   <h3 style="margin:16px 0 6px;font-size:15px">📄 Dispute replay — take the evidence to your RA</h3>
-  <p class="muted" style="margin-bottom:8px;line-height:1.55">One click builds a Markdown incident report from this page: audit timeline with timestamps, the debt ledger, every blocked queue-cut, and the current queue.
+  <p class="muted" style="margin-bottom:8px;line-height:1.55">One click builds a Markdown incident report from this page: audit timeline with timestamps (most recent 100 events), the debt ledger, blocked queue-cuts in that window plus the exact total counter, and the current queue.
   Generated locally, nothing uploaded — it only contains names/rooms typed on this page, so check it before sharing (initials are enough).</p>
   <div class="row">
     <button id="exportBtn" class="ghost">📄 Export dispute report (.md)</button>

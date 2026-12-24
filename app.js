@@ -25,7 +25,7 @@ function etaText(eta){
 }
 function nextFreeMin(machines){
   if(machines.some(m=>m.status==='available'))return 0;
-  const times=machines.map(m=>m.status==='done'&&m.doneAt?Math.min(m.doneAt+15*MIN,now()+5*MIN)
+  const times=machines.map(m=>m.status==='done'&&m.doneAt?Math.min(m.doneAt+15*MIN,now()+3*MIN)
     :m.status==='reserved'?now()+(m.cycle||30)*MIN
     :m.status==='running'&&m.endsAt?m.endsAt:Infinity).filter(Number.isFinite);
   if(!times.length)return null;
@@ -116,9 +116,14 @@ function fairnessTimeline(log,waitlist,nowMs,limit){
 // public audit timeline, one slot per person still applies, and debt is
 // only ever earned from recorded waits, never self-claimed.
 const WEEK_MS=7*24*60*MIN, DEBT_THRESHOLD=15, DEBT_CREDIT_CAP=15, LOAD_CREDIT_MIN=10;
-function emptyLedgerEntry(name){return{name:cleanName(name),waits:[],completions:[],noShows:[],uses:[],lastUsedAt:null};}
+function emptyLedgerEntry(name){return{name:cleanName(name),waits:[],completions:[],noShows:[],uses:[],spent:[],lastUsedAt:null};}
 function ensureLedger(s){
-  if(!s.ledger||typeof s.ledger!=='object'||Array.isArray(s.ledger))s.ledger={};
+  // Null-prototype book: a student named "__proto__" or "constructor"
+  // must be a ledger row, not prototype pollution that wedges tick().
+  if(!s.ledger||typeof s.ledger!=='object'||Array.isArray(s.ledger)
+    ||Object.getPrototypeOf(s.ledger)!==null)
+    s.ledger=Object.assign(Object.create(null),
+      (s.ledger&&typeof s.ledger==='object'&&!Array.isArray(s.ledger))?s.ledger:{});
   return s.ledger;
 }
 function ledgerEntryFor(s,name,create){
@@ -139,6 +144,7 @@ function ledgerEntryFor(s,name,create){
 function pruneLedgerEntry(e,at){
   const cut=at-WEEK_MS;
   e.waits=(e.waits||[]).filter(w=>w&&w.t>=cut).slice(-50);
+  e.spent=(e.spent||[]).filter(w=>w&&w.t>=cut).slice(-50);
   for(const k of['completions','noShows','uses'])
     e[k]=(e[k]||[]).filter(t=>Number.isFinite(t)&&t>=cut).slice(-50);
   return e;
@@ -146,15 +152,30 @@ function pruneLedgerEntry(e,at){
 function recordWait(name,min,at){
   min=Math.max(0,Math.round(min||0));if(!cleanName(name)||!min)return;
   const e=ledgerEntryFor(state,name,true);if(!e)return;
+  if(!Array.isArray(e.waits))e.waits=[];
   e.waits.push({t:at===undefined?now():at,min});pruneLedgerEntry(e,at===undefined?now():at);
 }
 function recordLedgerEvent(name,kind,at){
   if(!cleanName(name))return;
   const e=ledgerEntryFor(state,name,true);if(!e)return;
   const t=at===undefined?now():at;
+  if(!Array.isArray(e[kind]))e[kind]=[];
   e[kind].push(t);
   if(kind==='uses'||kind==='completions')e.lastUsedAt=Math.max(e.lastUsedAt||0,t);
   pruneLedgerEntry(e,t);
+}
+/* Spending a boost consumes the debt that bought it. Credit is
+   floor(debt/2) capped at 15, so an applied +N boost deducts 2N debt
+   at assignment time -- the same wait cannot buy priority again next
+   join. Joining and cancelling without being assigned spends nothing. */
+function recordCreditSpent(name,boostMin,at){
+  boostMin=Math.max(0,Math.floor(boostMin||0));
+  if(!cleanName(name)||!boostMin)return 0;
+  const e=ledgerEntryFor(state,name,true);if(!e)return 0;
+  const t=at===undefined?now():at;
+  if(!Array.isArray(e.spent))e.spent=[];
+  e.spent.push({t,min:2*boostMin});pruneLedgerEntry(e,t);
+  return 2*boostMin;
 }
 const recordCompletion=(name,at)=>recordLedgerEvent(name,'completions',at);
 const recordNoShow=(name,at)=>recordLedgerEvent(name,'noShows',at);
@@ -169,7 +190,9 @@ function ledgerRow(name,entry,nowMs,queuedInfo){
   const noShows=(entry&&Array.isArray(entry.noShows)?entry.noShows:[]).filter(t=>t>=cut).length;
   const recentUses=(entry&&Array.isArray(entry.uses)?entry.uses:[]).filter(t=>t>=cut).length;
   const lastUsedAt=entry&&Number.isFinite(entry.lastUsedAt)?entry.lastUsedAt:null;
-  const debt=Math.max(0,waitedMin-LOAD_CREDIT_MIN*(completed+noShows));
+  const spentMin=(entry&&Array.isArray(entry.spent)?entry.spent:[])
+    .filter(w=>w&&w.t>=cut).reduce((a,w)=>a+Math.max(0,w.min||0),0);
+  const debt=Math.max(0,waitedMin-LOAD_CREDIT_MIN*(completed+noShows)-spentMin);
   const creditMin=debt<DEBT_THRESHOLD?0:Math.min(DEBT_CREDIT_CAP,Math.floor(debt/2));
   const boostMin=queuedInfo?queuedInfo.boostMin||0:0;
   let reason;
@@ -180,7 +203,7 @@ function ledgerRow(name,entry,nowMs,queuedInfo){
   else if(waitedMin||completed||noShows)reason=`No fairness debt — ${waitedMin} min waited, ${completed} completed, ${noShows} no-show${noShows===1?'':'s'} this week`;
   else reason='No waits recorded yet this week';
   return{name,waitedMin,pastWaitMin,currentWaitMin,waitCount:waits.length,
-    completed,noShows,recentUses,lastUsedAt,debt,creditMin,boostMin,
+    completed,noShows,recentUses,lastUsedAt,spentMin,debt,creditMin,boostMin,
     queued:!!queuedInfo,queuePos:queuedInfo?queuedInfo.queuePos:null,reason};
 }
 /* Every person the ledger knows about, plus everyone currently queued
@@ -223,10 +246,27 @@ async function requestNotify(){
 }
 /* Anti-gaming: one queue slot per person. Same normalized name already
    queued = duplicate, whatever room they type the second time. */
-const normName=s=>String(s||'').trim().toLowerCase();
+// Fold zero-width characters, full-width forms and runs of internal
+// whitespace, so "Mary  Ann"/"Mary Ann" and "Al\u200bex"/"Alex" match for
+// one-slot / owner checks (honour-system identity, but not trivially
+// split by invisible characters).
+const normName=s=>String(s||'').normalize('NFKC')
+  .replace(/[\u200b\u200c\u200d\ufeff\u2060\u00ad]/g,'')
+  .trim().replace(/\s+/g,' ').toLowerCase();
 function duplicateInQueue(waitlist,name){
   const n=normName(name);
   return !!n&&waitlist.some(w=>normName(w.name)===n);
+}
+/* One slot per person means one slot total: queued, reserved, running
+   or done-awaiting-pickup all count. A running/done owner queueing
+   again would hold two machines at once. The wash->dry handoff joins
+   the dryer queue only after pickup clears the washer, so it is
+   unaffected. */
+function ownsSlot(name,exceptId){
+  const n=normName(name);if(!n)return false;
+  return state.machines.some(m=>m.id!==exceptId
+    &&['reserved','running','done'].includes(m.status)
+    &&normName(m.user)===n);
 }
 function seed(){
   const D=Date.now();
@@ -308,22 +348,39 @@ function scenarioState(id){
   }
   return null;
 }
+let scenarioUndo=null; // snapshot of the room before the last scenario
 function applyScenario(id){
   if(storyRunning){toast('🎬 Demo story playing — sit back!');return false;}
   const s=scenarioState(id);
   if(!s)return false;
+  // One click replaces the room, so keep a one-step undo snapshot --
+  // a judge (or a real student) who clicks by accident gets their
+  // room back instead of a wiped queue. No confirm dialog: that
+  // would slow the demo down for everyone.
+  try{scenarioUndo=JSON.stringify(state);}catch(e){scenarioUndo=null;}
   s.history=state.history||{};s.loads=state.loads||0; // keep heatmap history
   if(state.ledger&&Object.keys(state.ledger).length)s.ledger=state.ledger; // and the debt ledger
   state=migrate(s);currentScenario=id;heatCache='';
   save();render();
   const sc=SCENARIOS.find(x=>x.id===id);
-  toast(`${sc?sc.label:id} scenario loaded — check the advice card by the heatmap`);
+  toast(`${sc?sc.label:id} scenario loaded — check the advice card by the heatmap (Undo scenario restores your room)`);
+  return true;
+}
+function undoScenario(){
+  if(storyRunning){toast('🎬 Demo story playing — sit back!');return false;}
+  if(!scenarioUndo){toast('Nothing to undo — no scenario loaded yet');return false;}
+  try{state=migrate(JSON.parse(scenarioUndo));}catch(e){scenarioUndo=null;return false;}
+  scenarioUndo=null;currentScenario=null;heatCache='';
+  save();render();
+  toast('↩ Room restored to before the scenario');
   return true;
 }
 const STATUSES=['available','running','reserved','done','broken'];
 const NEEDS=['washer','dryer','either'];
 const clampCycle=c=>{const n=parseInt(c,10);return Number.isFinite(n)?Math.min(120,Math.max(5,n)):30;};
-const cleanName=v=>String(v||'').trim().slice(0,24);
+const cleanName=v=>String(v||'').normalize('NFKC')
+  .replace(/[\u200b\u200c\u200d\ufeff\u2060\u00ad]/g,'')
+  .trim().replace(/\s+/g,' ').slice(0,24);
 const cleanRoom=v=>String(v||'').trim().slice(0,12);
 function migrate(s){
   if(!s||typeof s!=='object')s=seed();
@@ -339,8 +396,11 @@ function migrate(s){
     .map(r=>({t:r.t,machine:String(r.machine||'').slice(0,8),owner:cleanName(r.owner),
       by:cleanName(r.by),photo:String(r.photo||'photo placeholder').slice(0,120)})).slice(-50);
   for(const k in s.stats)if(!Number.isFinite(s.stats[k])||s.stats[k]<0)s.stats[k]=0;
+  const seenNames=new Set();
   s.waitlist=(Array.isArray(s.waitlist)?s.waitlist:[])
-    .filter(w=>w&&cleanName(w.name))
+    .filter(w=>{if(!w||!cleanName(w.name))return false;
+      const k=normName(w.name);if(seenNames.has(k))return false;seenNames.add(k);return true;})
+    .slice(0,200)
     .map(w=>({name:cleanName(w.name),room:cleanRoom(w.room),
       need:NEEDS.includes(w.need)?w.need:'either',
       joinedAt:Number.isFinite(w.joinedAt)?w.joinedAt:Date.now(),
@@ -349,7 +409,7 @@ function migrate(s){
       ...(cleanName(w.buddyWith)?{buddyWith:cleanName(w.buddyWith)}:{}),
       ...(w.relayOk===true?{relayOk:true}:{})}));
   const rawLedger=(s.ledger&&typeof s.ledger==='object'&&!Array.isArray(s.ledger))?s.ledger:{};
-  s.ledger={};
+  s.ledger=Object.create(null);
   {
     for(const e of Object.values(rawLedger).slice(0,100)){
       if(!e||typeof e!=='object'||!cleanName(e.name))continue;
@@ -357,12 +417,16 @@ function migrate(s){
       s.ledger[normName(e.name)]={name:cleanName(e.name),
         waits:(Array.isArray(e.waits)?e.waits:[]).filter(w=>w&&Number.isFinite(w.t)&&Number.isFinite(w.min))
           .map(w=>({t:w.t,min:Math.min(10080,Math.max(0,Math.round(w.min)))})).slice(-50),
+        spent:(Array.isArray(e.spent)?e.spent:[]).filter(w=>w&&Number.isFinite(w.t)&&Number.isFinite(w.min))
+          .map(w=>({t:w.t,min:Math.min(10080,Math.max(0,Math.round(w.min)))})).slice(-50),
         completions:ts(e.completions),noShows:ts(e.noShows),uses:ts(e.uses),
         lastUsedAt:Number.isFinite(e.lastUsedAt)?e.lastUsedAt:null};
     }
   }
   const raw=Array.isArray(s.machines)&&s.machines.length?s.machines:seed().machines;
-  s.machines=raw.filter(m=>m&&m.id).map(m=>{
+  const seenIds=new Set();
+  s.machines=raw.filter(m=>{if(!m||!m.id)return false;
+    const k=String(m.id).slice(0,8);if(seenIds.has(k))return false;seenIds.add(k);return true;}).map(m=>{
     const out={doneAt:null,endsAt:null,user:'',room:'',...m};
     out.id=String(m.id).slice(0,8);
     out.type=m.type==='dryer'?'dryer':'washer';
@@ -387,16 +451,40 @@ function migrate(s){
     return out;
   });
   if(!s.machines.length)s.machines=seed().machines;
+  // One slot per person is an invariant, not just a join-time check:
+  // a corrupt/legacy save must not resurrect someone who already owns
+  // a reserved/running/done machine back into the queue for a second.
+  s.waitlist=s.waitlist.filter(w=>!s.machines.some(m=>
+    ['reserved','running','done'].includes(m.status)
+    &&normName(m.user)===normName(w.name)));
   return s;
 }
+/* Pure load decision, exported for tests. A demo room saved yesterday
+   would greet a judge with every timer long expired, so machines /
+   waitlist / log reseed after 3 hours -- but the Fairness Debt Ledger
+   is a 7-day record and must survive that reseed, along with heatmap
+   history, fairness counters and relay log. Legacy saves without
+   savedAt are migrated, never wiped. */
+function loadFrom(raw,nowMs){
+  nowMs=nowMs===undefined?Date.now():nowMs;
+  let s=null;
+  try{s=typeof raw==='string'?JSON.parse(raw):raw;}catch(e){}
+  if(s&&Array.isArray(s.machines)){
+    if(!(s.savedAt&&nowMs-s.savedAt>3*60*MIN))return migrate(s);
+    const old=migrate(s), fresh=seed();
+    fresh.ledger=old.ledger;fresh.history=old.history;
+    fresh.stats=old.stats;fresh.loads=old.loads;fresh.relayLog=old.relayLog;
+    fresh.log.push({t:nowMs,msg:'Room reseeded after 3+ hours away — 7-day fairness ledger, history and counters kept'});
+    return migrate(fresh);
+  }
+  return seed();
+}
 function load(){
-  try{const s=JSON.parse(localStorage.getItem(KEY));
-    // A demo state saved yesterday would greet a judge with every timer
-    // long expired; reseed when it is over 3 hours old. Legacy saves
-    // without savedAt are migrated, never wiped.
-    if(s&&Array.isArray(s.machines)&&!(s.savedAt&&Date.now()-s.savedAt>3*60*MIN))return migrate(s);
-  }catch(e){}
-  const s=seed();try{localStorage.setItem(KEY,JSON.stringify(s));}catch(e){}return s;
+  let raw=null;
+  try{raw=localStorage.getItem(KEY);}catch(e){}
+  const s=loadFrom(raw);
+  try{localStorage.setItem(KEY,JSON.stringify(s));}catch(e){}
+  return s;
 }
 function save(){if(!HAS_DOM||storyRunning)return;state.savedAt=Date.now();try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}}
 /* Rebuilding innerHTML every second would steal keyboard focus from
@@ -457,6 +545,10 @@ function promote(){
         ensureStats(state);state.stats.assignments++;state.stats.waits++;state.stats.totalWaitMin+=waitMin;
         recordWait(w.name,waitMin);
         addLog(`${w.name} auto-assigned to ${m.id} (queue #${i+1}, waited ${waitMin} min)`);
+        if(w.boostMin>0){
+          const spent=recordCreditSpent(w.name,w.boostMin);
+          addLog(`⚖️ Fairness credit spent: ${w.name}'s +${w.boostMin} min boost consumed ${spent} fairness debt — the same wait cannot buy priority twice`);
+        }
         toast(`🎉 ${w.name}: ${m.id} is yours — start within 10 min`);
         notify('DormLaundry Live',`${w.name}: ${m.id} is yours — start within 10 min`,w.name);
         changed=true;progressed=true;break;
@@ -474,12 +566,14 @@ function etaFor(index,list){
   const t=now();
   // Free-times per type. A reserved machine will most likely be started,
   // so it frees a cycle from now, not at its no-show expiry. A done
-  // machine frees on pickup (~5 min) or auto-release at 15 min.
+  // machine frees on pickup (~3 min typical) or auto-release at
+  // 15 min -- whichever the clock says is sooner, so a load done
+  // 14 min ago correctly reads as freeing in ~1 min, not 5.
   const free={washer:[],dryer:[]};
   for(const m of state.machines){
     if(m.status==='broken')continue;
     const at=m.status==='available'?t
-      :m.status==='done'?Math.min((m.doneAt??t)+15*MIN,t+5*MIN)
+      :m.status==='done'?Math.min((m.doneAt??t)+15*MIN,t+3*MIN)
       :m.status==='reserved'?t+(m.cycle||30)*MIN
       :(m.endsAt??t);
     free[m.type].push(at);
@@ -760,7 +854,8 @@ function tick(){
         notify('DormLaundry Live',`${m.id}: your clothes have waited ${lvl===2?'10':'5'} min — auto-release at 15 min`,m.user);
       }
     }
-    if(m.status==='done'&&m.doneAt&&t-m.doneAt>=RELAY_AFTER_MIN*MIN&&m.relayOk&&!m.relay){
+    if(m.status==='done'&&m.doneAt&&t-m.doneAt>=RELAY_AFTER_MIN*MIN&&m.relayOk
+      &&(!m.relay||normName(m.relay.to)!==normName((relayCandidate(m)||{}).name))){
       const next=relayCandidate(m);
       if(next){
         m.relay={to:next.name,offeredAt:t};ch=true;
@@ -832,16 +927,16 @@ function render(){
           :`🤝 Owner opted in to relay pickup${rs.next?` by ${esc(rs.next)} (next in line)`:''} if ${RELAY_AFTER_MIN}+ min late.`)
         :'🔒 Owner did not opt in to relay pickup — please do not move their clothes.'}</div>`;
     }
-    if(m.status==='available')btns=`<button data-act="start" data-id="${m.id}">Start cycle</button><button data-act="break" data-id="${m.id}">Report broken</button>`;
-    else if(m.status==='broken')btns=`<button data-act="repair" data-id="${m.id}">Mark repaired</button>`;
-    else if(m.status==='reserved')btns=`<button data-act="start" data-id="${m.id}">Start cycle</button><button data-act="release" data-id="${m.id}">Release</button>`;
-    else if(m.status==='done')btns=`<button data-act="pickup" data-id="${m.id}">Picked up ✓</button>${m.type==='washer'?`<button data-act="pickupDryer" data-id="${m.id}">Picked up + dryer queue</button>`:''}${relayState(m).ready?`<button data-act="relayPickup" data-id="${m.id}">🤝 Relay pickup by ${esc(relayState(m).next)}</button>`:''}`;
-    else btns=`<button data-act="finish" data-id="${m.id}">Finish early</button><button data-act="break" data-id="${m.id}">Report broken</button>`;
+    if(m.status==='available')btns=`<button data-act="start" data-id="${esc(m.id)}">Start cycle</button><button data-act="break" data-id="${esc(m.id)}">Report broken</button>`;
+    else if(m.status==='broken')btns=`<button data-act="repair" data-id="${esc(m.id)}">Mark repaired</button>`;
+    else if(m.status==='reserved')btns=`<button data-act="start" data-id="${esc(m.id)}">Start cycle</button><button data-act="release" data-id="${esc(m.id)}">Release</button>`;
+    else if(m.status==='done')btns=`<button data-act="pickup" data-id="${esc(m.id)}">Picked up ✓</button>${m.type==='washer'?`<button data-act="pickupDryer" data-id="${esc(m.id)}">Picked up + dryer queue</button>`:''}${relayState(m).ready?`<button data-act="relayPickup" data-id="${esc(m.id)}">🤝 Relay pickup by ${esc(relayState(m).next)}</button>`:''}`;
+    else btns=`<button data-act="finish" data-id="${esc(m.id)}">Finish early</button><button data-act="break" data-id="${esc(m.id)}">Report broken</button>`;
     const brokenNote=m.status==='broken'
       ?`<div class="pickup">🔧 Reported broken${m.brokenAt?` <span data-ago="${m.brokenAt}">${ago(t-m.brokenAt)}</span>`:''} — self-reported, unverified. Works fine? Mark repaired and the queue will use it.</div>`:'';
     const who=m.user&&m.status!=='reserved'?`<div class="who">${esc(m.user)}${m.room?' · Room '+esc(m.room):''}</div>`
       :m.status==='reserved'&&m.room?`<div class="who">Room ${esc(m.room)}</div>`:'';
-    return `<div class="machine ${m.status}"><div class="mid">${m.id} <span class="pill">${m.type}</span></div><div class="status">${esc(statusLabel(m))}</div>${cd}${extra}${brokenNote}${who}<div class="acts">${btns}</div></div>`;
+    return `<div class="machine ${m.status}"><div class="mid">${esc(m.id)} <span class="pill">${esc(m.type)}</span></div><div class="status">${esc(statusLabel(m))}</div>${cd}${extra}${brokenNote}${who}<div class="acts">${btns}</div></div>`;
   }).join(''));
   setHTML($('waitlist'),s.waitlist.length
     ?s.waitlist.map((w,i)=>{
@@ -859,6 +954,20 @@ function render(){
   document.querySelectorAll('[data-ago]').forEach(el=>{el.textContent=ago(t-(+el.dataset.ago));});
 }
 
+/* Owner-action guard, same rule as start/release: a typed name that is
+   not the owner cannot finish, pick up or cancel for them -- that
+   would bypass relay opt-in through the ordinary buttons. A blank
+   name is the owner acting on this single device (honour system,
+   stated in the UI); identity here is a typed name, not an account. */
+function ownerGuard(m,actor,verb){
+  const typed=(actor?String(actor.name||''):inputVal('name')).trim();
+  if(!typed||!m.user||normName(typed)===normName(m.user))return false;
+  ensureStats(state);state.stats.cutsBlocked++;
+  addLog(`${typed} tried to ${verb} ${m.id}, ${m.user}'s load — blocked (only ${m.user} can, or an opted-in relay pickup)`);
+  save();render();
+  toast(`${m.id} is ${m.user}'s load — only they can ${verb} it 🙂`);
+  return true;
+}
 function act(a,id,force,actor){
   if(storyRunning&&!force)return toast('🎬 Demo story playing — sit back!');
   const m=state.machines.find(x=>x.id===id);if(!m)return false;
@@ -892,6 +1001,13 @@ function act(a,id,force,actor){
       // (stale saved state, future code paths): Start must not cut the
       // queue any more than Reserve can. The head of the queue starting
       // it themselves is fine — they leave the waitlist.
+      if(typedName&&ownsSlot(typedName,m.id)){
+        ensureStats(state);state.stats.cutsBlocked++;
+        addLog(`${typedName} tried to start ${m.id} while already holding another machine — blocked (one slot per person)`);
+        save();render();
+        toast(`You already have a machine, ${typedName} — one slot per person 🙂`);
+        return false;
+      }
       const head=state.waitlist.find(w=>w.need==='either'||w.need===m.type);
       if(head&&normName(head.name)!==normName(typedName)){
         ensureStats(state);state.stats.cutsBlocked++;
@@ -901,19 +1017,26 @@ function act(a,id,force,actor){
         toast(`${head.name} is first in line for that — join the waitlist, no cutting 🙂`);
         return false;
       }
-      if(head){recordWait(head.name,(now()-(head.joinedAt||now()))/MIN);state.waitlist.splice(state.waitlist.indexOf(head),1);clearBuddy(head.name);}
+      if(head){recordWait(head.name,(now()-(head.joinedAt||now()))/MIN);
+        if(head.boostMin>0)recordCreditSpent(head.name,head.boostMin);
+        state.waitlist.splice(state.waitlist.indexOf(head),1);clearBuddy(head.name);}
       if(!typedName){toast('Enter your name above first — then Start 🙂');if(HAS_DOM)$('name').focus();return false;}
       name=typedName;room=typedRoom;
     }
     m.status='running';m.endsAt=now()+((m.cycle&&m.user===name)?m.cycle:cycle())*MIN;
     m.user=name||'—';m.room=room;m.doneAt=null;m.remindedLevel=0;m.brokenAt=null;m.relay=null;
-    if(actor&&actor.relayOk!==undefined)m.relayOk=actor.relayOk===true;
-    else if(HAS_DOM&&$('relayOk'))m.relayOk=$('relayOk').checked===true;
+    // Booking-time relay opt-in is a promise: starting the reservation
+    // must not silently revoke it just because the form checkbox is
+    // currently unticked. The checkbox/actor can only ADD opt-in here;
+    // a fresh walk-up start takes the checkbox as-is.
+    if(actor&&actor.relayOk!==undefined)m.relayOk=m.relayOk===true||actor.relayOk===true;
+    else if(HAS_DOM&&$('relayOk'))m.relayOk=m.relayOk===true||$('relayOk').checked===true;
     state.loads=(state.loads||0)+1;recordStart();recordUse(name);
     addLog(`${m.id} started${name?' by '+name:''}`);
     save();render();
     return true;
   }else if(a==='finish'){
+    if(ownerGuard(m,actor,'finish early'))return false;
     m.status='done';m.doneAt=now();m.endsAt=null;
     addLog(`${m.id} finished early — ${m.user||'owner'}, pick up your clothes!`);
   }else if(a==='relayPickup'){
@@ -938,6 +1061,7 @@ function act(a,id,force,actor){
     promote();
     toast(`🤝 Relay done — ${owner||'owner'}'s load is on the shelf, ${m.id} freed fairly`);
   }else if(a==='pickup'||a==='pickupDryer'){
+    if(ownerGuard(m,actor,'pick up'))return false;
     ensureStats(state);state.stats.pickups++;recordCompletion(m.user);
     const owner=m.user,ownerRoom=m.room,ownerRelay=m.relayOk===true;
     addLog(`${m.id} picked up by ${owner||'owner'} — machine free`);
@@ -965,9 +1089,26 @@ function act(a,id,force,actor){
     addLog(`${m.id} released by ${m.user||'owner'}`);m.user='';m.room='';m.relayOk=false;m.relay=null;promote();
   }else if(a==='break'){
     const prev=m.status,reporter=cleanName(actor?actor.name:inputVal('name'));
+    // Reserved and running owners both lose a machine they were
+    // already assigned; both are restored to the front. A done owner
+    // needs their clothes, not a machine: record the completion so
+    // the ledger does not pretend the load never happened.
+    const displaced=(prev==='reserved'||prev==='running')&&m.user
+      ?{name:m.user,room:m.room||'',cycle:m.cycle||30,relayOk:m.relayOk===true}:null;
+    const doneOwner=prev==='done'&&m.user?m.user:null;
     m.status='broken';m.endsAt=null;m.doneAt=null;m.brokenAt=now();
-    addLog(`${m.id} reported out of order${reporter?` by ${reporter}`:''} (self-reported, unverified)${prev==='running'&&m.user?` mid-cycle (${m.user}, collect your clothes)`:prev==='reserved'&&m.user?` — ${m.user}'s reservation is gone, please rejoin the queue`:prev==='done'&&m.user?` with ${m.user}'s clothes inside`:''}`);
+    addLog(`${m.id} reported out of order${reporter?` by ${reporter}`:''} (self-reported, unverified)${prev==='running'&&displaced?` mid-cycle (${displaced.name}, collect your clothes) — restored to the front of the ${m.type} queue (they were already assigned, so this is not cutting)`:displaced?` — ${displaced.name}'s reservation is gone, restored to the front of the ${m.type} queue (they were already assigned, so this is not cutting)`:doneOwner?` with ${doneOwner}'s clothes inside`:''}`);
     m.user='';m.room='';m.remindedLevel=0;m.relayOk=false;m.relay=null;
+    if(doneOwner)recordCompletion(doneOwner);
+    // A broken report must not punish the person who was already
+    // assigned: restore them to the front (one-slot rule still applies)
+    // and let promote() hand them another machine if one is free.
+    if(displaced&&!duplicateInQueue(state.waitlist,displaced.name)
+      &&!ownsSlot(displaced.name)){
+      state.waitlist.unshift({name:displaced.name,room:displaced.room,cycle:displaced.cycle,
+        need:m.type,joinedAt:now(),...(displaced.relayOk?{relayOk:true}:{})});
+      promote();
+    }
     toast(`🔧 ${m.id} marked out of order — queue ETAs updated, nobody will be sent to it`);
   }else if(a==='repair'){
     m.status='available';m.endsAt=null;m.doneAt=null;m.user='';m.room='';m.brokenAt=null;m.relayOk=false;m.relay=null;
@@ -976,24 +1117,36 @@ function act(a,id,force,actor){
   save();render();
   return true;
 }
-function cancel(i){
+function cancel(i,actor){
+  const target=state.waitlist[i];
+  if(!target)return false;
+  // Same owner rule: a typed name cannot cancel someone else's place.
+  // No actor / blank name = the waiter acting on this device.
+  const typed=(actor?String(actor.name||''):inputVal('name')).trim();
+  if(typed&&normName(typed)!==normName(target.name)){
+    ensureStats(state);state.stats.cutsBlocked++;
+    addLog(`${typed} tried to cancel ${target.name}'s queue place — blocked`);
+    save();render();
+    toast(`Only ${target.name} can cancel their queue place 🙂`);
+    return false;
+  }
   const w=state.waitlist.splice(i,1)[0];
   if(w){recordWait(w.name,(now()-(w.joinedAt||now()))/MIN);clearBuddy(w.name);addLog(`${w.name} left the waitlist`);toast(`${w.name} left the queue`);}
   save();render();
   return !!w;
 }
-function cancelByName(name){
+function cancelByName(name,actor){
   const i=state.waitlist.findIndex(w=>normName(w.name)===normName(name));
-  return i<0?false:cancel(i);
+  return i<0?false:cancel(i,actor);
 }
 function joinQueue(name,room,cyc,nd,opts){
   name=cleanName(name);room=cleanRoom(room);cyc=clampCycle(cyc);
   nd=NEEDS.includes(nd)?nd:'either';
   if(!name)return 'invalid';
   if(duplicateInQueue(state.waitlist,name))return 'duplicate';
-  // One slot per person also means: already holding a reservation, you
-  // cannot queue for a second machine at the same time.
-  if(state.machines.some(m=>m.status==='reserved'&&normName(m.user)===normName(name)))return 'duplicate';
+  // One slot per person: reserved, running or done-awaiting-pickup
+  // all count -- no queueing for a second machine while holding one.
+  if(ownsSlot(name))return 'duplicate';
   const debt=debtFor(name),credit=debt.creditMin;
   const entry={name,room,cycle:cyc,need:nd,joinedAt:now(),
     ...(credit>0?{boostMin:credit}:{}),
@@ -1021,7 +1174,7 @@ function reserveMachine(name,room,cyc,nd,opts){
   nd=NEEDS.includes(nd)?nd:'either';
   if(!name)return 'invalid';
   if(duplicateInQueue(state.waitlist,name))return 'duplicate';
-  if(state.machines.some(m=>m.status==='reserved'&&normName(m.user)===normName(name)))return 'duplicate';
+  if(ownsSlot(name))return 'duplicate';
   const m=pickMachineFor({name,need:nd},state.waitlist,state.machines);
   if(!m)return 'none';
   if(state.waitlist.some(w=>w.need==='either'||w.need===m.type)){
@@ -1185,7 +1338,8 @@ function trialReportHTML(R){
 // When two students disagree about who was first, "the app said so" is
 // not evidence. This builds a plain-Markdown incident report from the
 // same state the page shows -- audit timeline with timestamps, fairness
-// debt ledger, every blocked queue-cut, current queue and machines --
+// debt ledger, blocked queue-cuts from the most recent 100 log
+// events (the exact total lives in the counters), current queue --
 // generated locally, downloaded or copied, nothing uploaded. It only
 // ever contains names/rooms typed on this page (initials work fine),
 // and it says so at the top, along with the honest caveat that machine
@@ -1222,7 +1376,7 @@ function buildDisputeReport(s,nowMs){
   for(const[k,v,hint]of fairnessSummary(stats))lines.push(`- ${k}: **${v}** — ${hint}`);
   lines.push(`- ${fairnessVerdict(stats)}`,'');
   lines.push('## Fairness Debt Ledger (last 7 days)','');
-  lines.push('Debt = minutes waited this week − 10 per completed load / no-show slot. Debt ≥ 15 earns a bounded priority credit (max +15 min of virtual queue time) on the next join; the reason is logged publicly below.','');
+  lines.push('Debt = minutes waited this week − 10 per completed load / no-show slot − debt spent on applied boosts. Debt ≥ 15 earns a bounded priority credit (max +15 min of virtual queue time) on the next join; spending it at assignment consumes the debt that bought it, and the reason is logged publicly below.','');
   if(ledger.length){
     lines.push('| Name | Waited this week | Completed | No-shows | Recent uses | Last used | Debt | Priority credit |','|---|---|---|---|---|---|---|---|');
     for(const r of ledger)
@@ -1235,10 +1389,12 @@ function buildDisputeReport(s,nowMs){
   if(relays.length)for(const r of relays)
     lines.push(`- ${isoT(r.t)} — ${mdEsc(r.by)} moved ${mdEsc(r.owner)}'s load from ${mdEsc(r.machine)} to the shelf (owner had opted in at booking; ${mdEsc(r.photo)})`);
   else lines.push('None recorded. Relay only ever happens when the owner opted in at booking, is 10+ min late, and the next person in line for that machine type does the move.');
-  lines.push('','## Blocked queue-cuts','');
+  lines.push('','## Blocked queue-cuts (most recent 100 events)','');
   if(blocked.length)for(const e of blocked)lines.push(`- ${isoT(e.t)} — ${mdEsc(e.text)}`);
-  else lines.push('None recorded — nobody has tried to cut the queue on this device.');
-  lines.push('','## Audit timeline (oldest first)','');
+  else lines.push('None in the most recent 100 events — nobody has tried to cut the queue lately on this device.');
+  if(stats.cutsBlocked>blocked.length)
+    lines.push(`- (${stats.cutsBlocked-blocked.length} earlier blocked attempt${stats.cutsBlocked-blocked.length===1?'':'s'} aged out of the 100-event log; the Queue-cuts blocked counter above, ${stats.cutsBlocked} total, is exact.)`);
+  lines.push('','## Audit timeline (most recent 100 events, oldest first)','');
   if(timeline.length)for(const e of timeline)
     lines.push(`- ${isoT(e.t)} ${e.icon} ${mdEsc(e.text)}`);
   else lines.push('No fairness events yet — join the queue or play the 30-second story and the story will be written here.');
@@ -1377,7 +1533,7 @@ function init(){
     const name=requireName();if(!name)return;
     const r=reserveMachine(name,$('room').value.trim(),cycle(),need(),{relayOk:$('relayOk')?$('relayOk').checked:false});
     if(r==='invalid')return toast('Enter your name first 🙂');
-    if(r==='duplicate')return toast('You already have a slot (queued or reserved) — one per person 🙂');
+    if(r==='duplicate')return toast('You already have a slot (queued, reserved, running or awaiting pickup) — one per person 🙂');
     if(r==='none')return toast('No matching machine free — Join waitlist gets you an ETA instead');
     if(r==='cut'){save();render();return toast('Someone is already queued for that — join the waitlist, no cutting 🙂');}
     toast(`${r} reserved for ${name} — start within 10 min`);
@@ -1387,7 +1543,7 @@ function init(){
     const name=requireName();if(!name)return;
     const assigned=joinQueue(name,$('room').value.trim(),cycle(),need(),{relayOk:$('relayOk')?$('relayOk').checked:false});
     if(assigned==='invalid')return toast('Enter your name first 🙂');
-    if(assigned==='duplicate')return toast('You already have a slot (queued or reserved) — one per person 🙂');
+    if(assigned==='duplicate')return toast('You already have a slot (queued, reserved, running or awaiting pickup) — one per person 🙂');
     if(!assigned){
       const i=state.waitlist.findIndex(w=>normName(w.name)===normName(name));
       toast(`✅ You're #${i+1} in the fair queue · ${etaText(etaFor(i))}`);
@@ -1417,6 +1573,7 @@ function init(){
   document.querySelectorAll('[data-scenario]').forEach(b=>{
     b.onclick=()=>applyScenario(b.dataset.scenario);
   });
+  const ub=$('undoScenarioBtn');if(ub)ub.onclick=undoScenario;
   const nb=$('notifyBtn');
   const notifyLabel=()=>{
     if(!nb||typeof Notification==='undefined')return;
@@ -1442,9 +1599,9 @@ if(typeof module!=='undefined'&&module.exports){
     ensureStats,esc,fmt,ago,promote,pickMachineFor,tick,act,joinQueue,cancel,
     clearBuddy,matchBuddies,normName,queueWhy,etaText,nextFreeMin,roomStatus,
     fairnessVerdict,reserveMachine,ord,displayPairs,cancelByName,notifyFor,clampCycle,
-    storySteps,fairnessTimeline,laundryAdvice,SCENARIOS,scenarioState,applyScenario,
+    storySteps,fairnessTimeline,laundryAdvice,SCENARIOS,scenarioState,applyScenario,undoScenario,loadFrom,ownsSlot,
     runFairnessTrial,trialReportHTML,fairnessLedger,debtFor,priorityCredit,
-    recordWait,recordCompletion,recordNoShow,recordUse,buildDisputeReport,
+    recordWait,recordCompletion,recordNoShow,recordUse,recordCreditSpent,buildDisputeReport,
     reportFilename,downloadDisputeReport,copyDisputeReport,relayState,relayCandidate,RELAY_AFTER_MIN,
     getState:()=>state,setState:s=>{state=migrate(s);}};
 }

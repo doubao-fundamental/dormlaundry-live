@@ -372,8 +372,11 @@ t('break mid-cycle clears the owner and logs collect-your-clothes', () => {
   assert.strictEqual(w1.status, 'broken');
   assert.strictEqual(w1.user, '');
   assert.ok(s.log.some(l => l.msg.includes('mid-cycle')));
+  // Round-2: the displaced running owner is restored to the front of
+  // the washer queue (she was already assigned), ahead of Sam.
+  assert.strictEqual(s.waitlist[0].name, 'Ava');
   assert.strictEqual(app.act('repair', 'W1', true), true);
-  assert.strictEqual(w1.user, 'Sam'); // repaired washer promoted to queue head
+  assert.strictEqual(w1.user, 'Ava'); // repaired washer goes back to Ava
 });
 
 t('starting a free machine requires a name; joinQueue reports instant assignment', () => {
@@ -861,10 +864,13 @@ t('debt boost never steals a reservation or cuts a claimed machine', () => {
   assert.strictEqual(app.act('start', 'W3', true, { name: 'Zoe', room: '402' }), false);
   assert.strictEqual(s.stats.cutsBlocked, 1);
   assert.strictEqual(s.machines.find(m => m.id === 'W3').user, 'Leo');
-  // Direct reserve past the queue is still a cut, credit or not.
+  // Direct reserve past the queue is still refused, credit or not.
+  // (Round-2 one-slot: Zoe still owns done D3, so this is 'duplicate'
+  // before it is even a cut; a non-owner would get 'cut'.)
   const w2 = s.machines.find(m => m.id === 'W2');
   w2.status = 'available'; w2.endsAt = null; w2.user = '';
-  assert.strictEqual(app.reserveMachine('Zoe', '402', 30, 'washer'), 'cut');
+  assert.strictEqual(app.reserveMachine('Zoe', '402', 30, 'washer'), 'duplicate');
+  assert.strictEqual(app.reserveMachine('Mallory', '666', 30, 'washer'), 'cut');
 });
 
 t('ledger records assignment waits, pickups, cancels and no-shows', () => {
@@ -918,7 +924,7 @@ t('dispute report contains timeline, ledger, blocked cuts, timestamp', () => {
   assert.ok(rep.includes('Zoe waited 42 min this week'));
   assert.ok(rep.includes('## Blocked queue-cuts'));
   assert.ok(rep.includes('Mallory tried to start W3, reserved for Leo — blocked'));
-  assert.ok(rep.includes('## Audit timeline (oldest first)'));
+  assert.ok(rep.includes('## Audit timeline (most recent 100 events, oldest first)'));
   assert.ok(rep.includes('Sam joined the waitlist (washer)'));
   assert.ok(rep.includes('## Queue right now'));
   assert.ok(rep.includes('Queue-cuts blocked: **1**'));
@@ -934,7 +940,7 @@ t('dispute report and ledger handle the empty state', () => {
   assert.deepStrictEqual(app.fairnessLedger(s, Date.now()), []);
   const rep = app.buildDisputeReport(s, Date.now());
   assert.ok(rep.includes('No fairness debt yet'));
-  assert.ok(rep.includes('None recorded — nobody has tried to cut'));
+  assert.ok(rep.includes('None in the most recent 100 events'));
   assert.ok(rep.includes('No one is waiting right now'));
   assert.ok(rep.includes('No fairness events yet'));
   assert.ok(rep.includes('only contains names/rooms typed on this page'));
@@ -949,7 +955,9 @@ t('migrate sanitizes corrupt ledger and keeps boost fields', () => {
     junk: { name: '', waits: [] },
     alsojunk: 'hello',
   };
-  bad.waitlist = [{ name: 'Zoe', room: '402', cycle: 30, need: 'washer',
+  // Ana, not Zoe: Zoe owns done D3 in the seed, and round-2 migrate
+  // drops queue entries that would give an owner a second slot.
+  bad.waitlist = [{ name: 'Ana', room: '402', cycle: 30, need: 'washer',
     joinedAt: Date.now(), boostMin: 99 }];
   const m = app.migrate(bad);
   assert.deepStrictEqual(Object.keys(m.ledger), ['zoe']);
@@ -1049,6 +1057,208 @@ t('migrate sanitizes relay fields and old saves default to no opt-in', () => {
   const m2 = app.migrate(old);
   assert.deepStrictEqual(m2.relayLog, []);
   assert.ok(m2.machines.every(x => x.relayOk === false));
+});
+
+
+t('start never revokes booking-time relay opt-in (checkbox only adds)', () => {
+  const s = fresh(st => {
+    st.waitlist = []; st.log = [];
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    Object.assign(st.machines.find(m => m.id === 'W1'), { status: 'available', user: '' });
+  });
+  assert.strictEqual(app.reserveMachine('Ana', '1', 30, 'washer', { relayOk: true }), 'W1');
+  // Actor explicitly passing relayOk:false (unticked form) must not revoke.
+  assert.ok(app.act('start', 'W1', true, { name: 'Ana', room: '1', relayOk: false }));
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').relayOk, true);
+});
+
+t('broken report on reserved machine restores owner to front of queue', () => {
+  const s = fresh(); // W3 reserved for Leo; Sam/Priya/You queue behind
+  const before = s.waitlist.map(w => w.name);
+  assert.ok(app.act('break', 'W3', true, { name: 'Alex' }));
+  const leoQueued = s.waitlist[0] && s.waitlist[0].name === 'Leo';
+  const leoReserved = s.machines.some(m => m.status === 'reserved' && m.user === 'Leo');
+  assert.ok(leoQueued || leoReserved, 'Leo keeps a slot, not sent to the back');
+  if (leoQueued) {
+    assert.strictEqual(s.waitlist[0].need, 'washer');
+    assert.deepStrictEqual(s.waitlist.slice(1).map(w => w.name), before);
+  }
+  assert.ok(s.log.some(l => /restored to the front/.test(l.msg)));
+  // One slot only: Leo cannot also join again.
+  assert.strictEqual(app.joinQueue('Leo', 'x', 30, 'washer'), 'duplicate');
+});
+
+t('migrate dedupes waitlist names and machine ids from corrupt saves', () => {
+  const bad = app.seed();
+  bad.waitlist = [
+    { name: 'Ana', room: '1', cycle: 30, need: 'washer', joinedAt: Date.now() },
+    { name: ' ana ', room: '9', cycle: 30, need: 'dryer', joinedAt: Date.now() },
+    { name: 'Bea', room: '2', cycle: 30, need: 'dryer', joinedAt: Date.now() }]; // Bea, not Ben (Ben owns running W2; one-slot migrate would drop him)
+  bad.machines.push({ ...bad.machines[0] });
+  const m = app.migrate(bad);
+  assert.deepStrictEqual(m.waitlist.map(w => w.name), ['Ana', 'Bea']);
+  assert.strictEqual(new Set(m.machines.map(x => x.id)).size, m.machines.length);
+});
+
+t('relay offer follows next-in-line when the queue changes', () => {
+  const s = fresh(); // Zoe D3 done opted-in; Jo next for dryer, then Ava? seed queue
+  const d3 = s.machines.find(m => m.id === 'D3');
+  d3.doneAt = Date.now() - 11 * MIN;
+  app.tick();
+  assert.strictEqual(d3.relay.to, 'Jo');
+  app.cancelByName('Jo');
+  // Next eligible for a dryer becomes whoever is now first either/dryer.
+  s.waitlist.unshift({ name: 'Kim', room: '3', cycle: 45, need: 'dryer', joinedAt: Date.now() });
+  app.tick();
+  assert.strictEqual(d3.relay.to, 'Kim');
+  assert.ok(app.act('relayPickup', 'D3', true, { name: 'Kim' }));
+});
+
+
+
+t('ledger survives __proto__/constructor names (fuzz-found tick wedge)', () => {
+  for (const n of ['__proto__', 'constructor', 'toString']) {
+    const s = fresh();
+    app.joinQueue(n, '1', 30, 'washer');
+    s.offset = (s.offset || 0) + 60 * MIN;
+    app.tick(); // promote -> recordWait must not throw
+    assert.ok(Object.keys(s.ledger).includes(n.toLowerCase()), n + ' is a ledger row');
+    assert.strictEqual({}.waits, undefined);
+  }
+});
+
+
+/* ---- Round-2 deep-dive regressions ---- */
+
+t('pickup/finish/cancel by a typed non-owner are refused and counted', () => {
+  const s = fresh(); // D3 done (Zoe), W1 running (Ava), Sam queued
+  assert.strictEqual(app.act('pickup', 'D3', true, { name: 'Mallory' }), false);
+  assert.strictEqual(s.machines.find(m => m.id === 'D3').status, 'done');
+  assert.strictEqual(app.act('pickupDryer', 'D3', true, { name: 'Mallory' }), false);
+  assert.strictEqual(app.act('finish', 'W1', true, { name: 'Mallory' }), false);
+  assert.strictEqual(s.machines.find(m => m.id === 'W1').status, 'running');
+  assert.strictEqual(app.cancelByName('Sam', { name: 'Mallory' }), false);
+  assert.ok(s.waitlist.some(w => w.name === 'Sam'));
+  assert.strictEqual(s.stats.cutsBlocked, 4);
+  assert.ok(s.log.some(l => /tried to pick up D3/.test(l.msg) && /blocked/.test(l.msg)));
+  // Owner and blank-name (honour-system) paths still work.
+  assert.strictEqual(app.act('finish', 'W1', true, { name: 'ava' }), true);
+  assert.strictEqual(app.act('pickup', 'D3', true), true);
+  assert.strictEqual(app.cancelByName('Sam', { name: 'Sam' }), true);
+});
+
+t('load reseed after 3h keeps the 7-day ledger, history and counters', () => {
+  const old = app.seed();
+  old.savedAt = Date.now() - 4 * 60 * MIN;
+  old.history = { '0-20': 5 }; old.loads = 9;
+  old.stats.cutsBlocked = 7;
+  old.ledger = { ana: { name: 'Ana', waits: [{ t: Date.now() - 24 * 60 * MIN, min: 40 }],
+    completions: [], noShows: [], uses: [], spent: [], lastUsedAt: null } };
+  old.waitlist = [{ name: 'Ghost', room: '1', cycle: 30, need: 'washer', joinedAt: old.savedAt }];
+  const s = app.loadFrom(JSON.stringify(old), Date.now());
+  assert.ok(s.ledger.ana, 'ledger survives reseed');
+  assert.deepStrictEqual(s.history, { '0-20': 5 });
+  assert.strictEqual(s.loads, 9);
+  assert.strictEqual(s.stats.cutsBlocked, 7);
+  assert.ok(!s.waitlist.some(w => w.name === 'Ghost')); // room reseeded
+  assert.ok(s.log.some(l => /ledger.*kept/.test(l.msg)));
+  // Fresh save is migrated as-is, legacy save without savedAt too.
+  const freshSave = app.seed(); freshSave.savedAt = Date.now();
+  assert.strictEqual(app.loadFrom(JSON.stringify(freshSave), Date.now()).waitlist.length, 3);
+  const legacy = app.seed(); delete legacy.savedAt;
+  assert.strictEqual(app.loadFrom(JSON.stringify(legacy), Date.now()).waitlist.length, 3);
+});
+
+t('one slot: running/done owners cannot queue, reserve or start a second', () => {
+  const s = fresh(); // Ava running W1, Zoe done D3
+  assert.strictEqual(app.joinQueue('Ava', '203', 30, 'dryer'), 'duplicate');
+  assert.strictEqual(app.joinQueue('Zoe', '402', 30, 'washer'), 'duplicate');
+  const w4 = s.machines.find(m => m.id === 'W4');
+  w4.status = 'available'; w4.brokenAt = null;
+  s.waitlist = [];
+  assert.strictEqual(app.reserveMachine('Ava', '203', 30, 'washer'), 'duplicate');
+  assert.strictEqual(app.act('start', 'W4', true, { name: 'Ava', room: '203' }), false);
+  assert.strictEqual(w4.status, 'available');
+  // Wash->dry handoff still works: pickup clears the slot first.
+  const w1 = s.machines.find(m => m.id === 'W1');
+  w1.status = 'done'; w1.doneAt = Date.now() - MIN; w1.endsAt = null;
+  assert.strictEqual(app.act('pickupDryer', 'W1', true, { name: 'Ava' }), true);
+  assert.ok(s.waitlist.some(w => w.name === 'Ava' && w.need === 'dryer')
+    || s.machines.some(m => m.user === 'Ava' && m.type === 'dryer'));
+});
+
+t('debt credit is consumed at assignment, not reusable next join', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    st.waitlist = []; st.log = [];
+    st.ledger = { zoe: { name: 'Zoe', waits: [{ t: Date.now() - 24 * 60 * MIN, min: 42 }],
+      completions: [Date.now() - 23 * 60 * MIN], noShows: [], uses: [], spent: [], lastUsedAt: null } };
+  });
+  assert.strictEqual(app.priorityCredit('Zoe'), 15); // debt 32
+  app.joinQueue('Zoe', '402', 30, 'washer');
+  assert.strictEqual(s.waitlist[0].boostMin, 15);
+  assert.strictEqual(app.priorityCredit('Zoe'), 15); // not spent until assigned
+  const w1 = s.machines.find(m => m.id === 'W1');
+  w1.status = 'available'; app.promote();
+  assert.strictEqual(w1.user, 'Zoe');
+  const row = app.debtFor('Zoe');
+  assert.strictEqual(row.spentMin, 30);              // 2 x boost consumed
+  assert.strictEqual(row.creditMin, 0);              // no double-dip
+  assert.ok(s.log.some(l => /Fairness credit spent/.test(l.msg)));
+  // Cancelling a boosted queue place spends nothing.
+  const s2 = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    st.waitlist = []; st.log = [];
+    st.ledger = { ana: { name: 'Ana', waits: [{ t: Date.now() - MIN, min: 40 }],
+      completions: [], noShows: [], uses: [], spent: [], lastUsedAt: null } };
+  });
+  app.joinQueue('Ana', '1', 30, 'washer');
+  assert.ok(app.cancelByName('Ana'));
+  assert.strictEqual(app.debtFor('Ana').spentMin, 0);
+});
+
+t('dispute report is honest about the 100-event log cap', () => {
+  const s = fresh(st => {
+    st.stats.cutsBlocked = 3;
+    st.log = [{ t: Date.now(), msg: 'Mallory tried to start W3 — blocked' }];
+  });
+  const rep = app.buildDisputeReport(s, Date.now());
+  assert.ok(rep.includes('## Blocked queue-cuts (most recent 100 events)'));
+  assert.ok(rep.includes('2 earlier blocked attempts aged out'));
+  assert.ok(rep.includes('3 total, is exact'));
+  assert.ok(!rep.includes('every blocked queue-cut'));
+});
+
+t('scenario load can be undone back to the previous room', () => {
+  const s = fresh(st => {
+    st.waitlist = [{ name: 'Mine', room: '1', cycle: 30, need: 'washer', joinedAt: Date.now() }];
+  });
+  assert.ok(app.applyScenario('many-broken'));
+  assert.ok(!app.getState().waitlist.some(w => w.name === 'Mine'));
+  assert.ok(app.undoScenario());
+  assert.ok(app.getState().waitlist.some(w => w.name === 'Mine'));
+  assert.strictEqual(app.undoScenario(), false); // one step only
+});
+
+t('done-machine ETA follows the auto-release clock', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    const d = st.machines.find(m => m.id === 'D1');
+    d.status = 'done'; d.user = 'Mia'; d.doneAt = Date.now() - 14 * MIN;
+    st.waitlist = [{ name: 'A', room: '', cycle: 30, need: 'dryer', joinedAt: Date.now() }];
+  });
+  assert.strictEqual(app.etaFor(0), 1);        // auto-release in ~1 min
+  assert.strictEqual(app.nextFreeMin(s.machines), 1);
+  s.machines.find(m => m.id === 'D1').doneAt = Date.now() - MIN;
+  assert.strictEqual(app.etaFor(0), 3);        // typical pickup, not 5
+});
+
+t('normName folds zero-width, full-width and double spaces', () => {
+  assert.strictEqual(app.normName('Al\u200bex'), 'alex');
+  assert.strictEqual(app.normName('Mary  Ann'), app.normName('Mary Ann'));
+  assert.strictEqual(app.normName('Ａｌｅｘ'), 'alex');
+  const s = fresh();
+  assert.strictEqual(app.joinQueue('S\u200bam', '999', 30, 'dryer'), 'duplicate');
 });
 
 console.log(`\n${passed} tests passed`);

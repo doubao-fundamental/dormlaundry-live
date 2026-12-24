@@ -40,6 +40,19 @@ everyone piles in at 8 PM because nobody knows when it is actually quiet.
   pickup" with escalating reminders (🔔 → ⏰ at 5 min → 🚨 at 10 min) and
   auto-releases to the lost & found shelf after 15 minutes, so one forgotten
   load can never block the room. No-show reservations expire after 10 minutes.
+- **Relay pickup (opt-in timeout hand-off).** At booking, the owner may
+  tick "if I'm 10+ min late, the next person in line may move my load to
+  the shelf". Only that next-in-line person (for that machine type) may
+  relay, only after 10 minutes; the move is logged with a photo
+  placeholder (a record that a photo belongs there — this single-device
+  demo stores no image and uploads nothing) into the audit timeline and
+  the dispute report, and the machine is then promoted fairly to the
+  queue head. Without opt-in, relay is refused and counted — nobody's
+  clothes are ever moved on someone else's say-so. The opt-in survives
+  starting the reservation (the form checkbox can only add it, never
+  silently revoke a booking-time promise), and if the queue head changes
+  the offer follows the current next-in-line. Seed state demos it: Zoe
+  opted in, so her late dryer offers a relay to Jo.
 - **Peak-demand heatmap + best-time recommendation.** A 7-day × 16-hour
   demand grid (seeded from typical dorm patterns and labelled as a prior,
   not measured data; real starts on your device are layered on top, with
@@ -61,13 +74,19 @@ everyone piles in at 8 PM because nobody knows when it is actually quiet.
   who tried to cut and was blocked, who got assigned after waiting how
   long, and who is still waiting right now (with their live wait).
   One slot per person: duplicate queue entries are rejected, and holding
-  a reservation blocks queueing for a second machine.
+  a reservation, a running cycle or a done load awaiting pickup all
+  block queueing/reserving/starting a second machine. A typed name that
+  is not the owner also cannot finish, pick up or cancel for them
+  (blank name = owner acting, single-device honour system) — relay
+  pickup with booking-time opt-in is the only exception.
 - **Fairness Debt Ledger.** FIFO is fair within one queue, but not across
   a week: the student whose machine broke after a 40-minute wait starts
   every new queue from zero. The ledger remembers each person's minutes
   waited, loads completed, no-shows and recent use over the last 7 days
   (recorded on assignment, cancel, pickup, no-show expiry and start).
-  Debt = waited − 10 per completed load / no-show slot. Debt ≥ 15 earns a
+  Debt = waited − 10 per completed load / no-show slot − debt spent on
+  applied boosts (spending a boost at assignment consumes the debt that
+  bought it, so one wait cannot buy priority twice). Debt ≥ 15 earns a
   bounded priority credit on the next join — max +15 min of virtual queue
   time — so a long-suffering student passes people who just arrived, but
   never someone already waiting longer than the credit, and never a
@@ -78,9 +97,10 @@ everyone piles in at 8 PM because nobody knows when it is actually quiet.
   Seed state ships Zoe with 42 min waited / debt 32 so the ledger is
   visible immediately; debt decays after 7 days and is never self-claimed.
 - **Dispute replay export.** One click (Export .md / Copy report) builds a
-  Markdown incident report for an RA: audit timeline with timestamps,
-  fairness counters, the debt ledger with per-person reasons, every
-  blocked queue-cut, and the current queue/machines. Generated locally,
+  Markdown incident report for an RA: audit timeline with timestamps
+  (most recent 100 events), fairness counters, the debt ledger with
+  per-person reasons, blocked queue-cuts in that window plus the exact
+  total counter, and the current queue/machines. Generated locally,
   nothing uploaded; it only contains names/rooms typed on this page and
   says so at the top, with the self-reported-status caveat.
 - **Notifications.** Opt-in browser notifications when *your* machine is
@@ -109,14 +129,16 @@ everyone piles in at 8 PM because nobody knows when it is actually quiet.
   not come down yet; reporting the last running machine broken flips it
   to do-not-come-down), so every branch is reachable in seconds through
   the same queue engine, no special cases. Loading one replaces the room
-  state like Reset (heatmap start-history is kept), and the buttons lock
+  state like Reset (heatmap start-history and the debt ledger are kept;
+  Undo scenario restores the previous room), and the buttons lock
   while the 30-second story plays.
 - Report broken (from any state, with who/what it displaced logged and
   the report shown as self-reported/unverified with its age) / mark
   repaired, activity log with timestamps, toasts,
   localStorage persistence (old saved state migrates automatically; a demo
-  state over 3 hours old reseeds instead of greeting you with expired
-  timers), two-step reset so one misclick cannot wipe the room, keyboard
+  state over 3 hours old reseeds the room instead of greeting you with
+  expired timers, while keeping the 7-day debt ledger, history and
+  fairness counters), two-step reset so one misclick cannot wipe the room, keyboard
   focus styles (per-second ticking never rebuilds the DOM under your
   focus), reduced-motion support and a narrow-screen layout.
 
@@ -132,14 +154,16 @@ ledger row) — the credit cap (+15 min) bounds what impersonation could
 ever buy, and every boost is publicly logged with its reason. Notifications only fire
 while this page is open in a browser that granted permission. Auto-release
 frees the slot in this system only; it does not authorise moving anyone's
-clothes — hall policy governs that. The heatmap covers 6 AM–9 PM and its
+clothes — hall policy governs that (relay pickup is the one exception,
+and only with the owner's booking-time opt-in; the photo is a placeholder
+record, not a stored image). The heatmap covers 6 AM–9 PM and its
 seeded prior is labelled as such in the UI. The queue engine, ETA simulation
 and fairness rules are the product; a shared backend (or QR check-in per
 machine feeding the same state machine) is the next step.
 
 ## Tests
 ```bash
-node test_app.js   # 60 headless logic tests, no DOM, no dependencies
+node test_app.js   # 77 headless logic tests, no DOM, no dependencies
 ```
 
 ## Run it
@@ -149,7 +173,7 @@ use "Reset demo data" (click twice to confirm) to restore the seed state,
 or just press "▶ Play the 30-second story" at the top.
 
 ## Tech
-Vanilla HTML/CSS/JavaScript, single page (`index.html` + `app.js`, ~1,400 lines, plus `test_app.js`).
+Vanilla HTML/CSS/JavaScript, single page (`index.html` + `app.js`, ~1,610 lines, plus `test_app.js`).
 Built during the Cosmo Hacks build window (Dec 19, 2026 – Jan 18, 2027).
 
 ## AI disclosure
@@ -157,7 +181,7 @@ Core JavaScript drafted with DeepSeek (deepseek-v4.1-flash via MegaSeek) over
 multiple iterations, then hardened by the author — queue/ETA simulation, demand model, buddy matching,
 pickup-state logic — then reviewed, patched (reserved-machine start flow,
 done-machine ETA edge case, demo-story consistency) and tested by the author
-(60 headless logic tests in `test_app.js` covering type-aware promotion,
+(77 headless logic tests in `test_app.js` covering type-aware promotion,
 FIFO order, either-need type balancing, reserved-machine start/release and
 queue-cut guards, direct-reserve one-slot/no-cut rules, invalid state
 transitions, expiry, auto-release, per-type ETA simulation, duplicate-entry
@@ -170,8 +194,15 @@ four-act demo story, fairness-timeline classification, the
 go/wait advice rules, fairness-debt calculation/decay, bounded priority
 insertion (never past a longer waiter, never stealing a reservation),
 ledger recording on assignment/pickup/cancel/no-show, dispute-report
-completeness and empty states, corrupt-ledger sanitization, plus a DOM
-smoke test of init/render/click flows).
+completeness and empty states, corrupt-ledger sanitization, relay-pickup
+opt-in carry-through, relay success/refusal guards and relay migration,
+relay opt-in surviving reservation start, broken-report queue
+restoration, corrupt-save dedupe, relay offer following the queue, and
+prototype-pollution-proof ledger names found by a 100,000-operation
+adversarial fuzz run, owner-action guards on pickup/finish/cancel,
+ledger-preserving reseed after 3 hours, running/done one-slot rules,
+debt-credit consumption, 100-event report honesty, scenario undo,
+done-machine ETA and name normalisation, plus a DOM smoke test of init/render/click flows).
 Page structure, copy and design by the author with AI assistance.
 
 ## Adversarial fairness trial
