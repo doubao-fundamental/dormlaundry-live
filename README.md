@@ -27,6 +27,10 @@ everyone piles in at 8 PM because nobody knows when it is actually quiet.
   (by machine type: "#4 overall, 3rd for a washer"), and an estimated wait
   simulated per type from machine free-times and the people ahead —
   a reserved machine counts as occupied for its cycle, not free at expiry.
+  When pickups could slip, the ETA shows its pessimistic bound too
+  ("est. wait ~3 min (up to ~14 if pickups slip)") instead of one
+  over-confident number — the exact stale-ETA complaint incumbent
+  laundry apps get in reviews.
   Reserving a machine someone is queued for is blocked — no cutting, period.
   Starting a machine is guarded the same way: a reservation can only be
   started or released by its owner, Start on a free machine cannot jump
@@ -73,6 +77,10 @@ everyone piles in at 8 PM because nobody knows when it is actually quiet.
   metrics, a fairness timeline tells the story oldest-first: who joined,
   who tried to cut and was blocked, who got assigned after waiting how
   long, and who is still waiting right now (with their live wait).
+  Every audit event is hash-chained (each entry hashes the previous
+  one), so editing or deleting a recorded event mid-chain breaks verification (truncating the newest entries would not be detected) —
+  the panel shows the chain head and the dispute report carries the
+  integrity line (tamper-evidence, honestly not a signature).
   One slot per person: duplicate queue entries are rejected, and holding
   a reservation, a running cycle or a done load awaiting pickup all
   block queueing/reserving/starting a second machine. A typed name that
@@ -163,7 +171,7 @@ machine feeding the same state machine) is the next step.
 
 ## Tests
 ```bash
-node test_app.js   # 77 headless logic tests, no DOM, no dependencies
+node test_app.js   # 82 headless logic tests, no DOM, no dependencies
 ```
 
 ## Run it
@@ -173,7 +181,7 @@ use "Reset demo data" (click twice to confirm) to restore the seed state,
 or just press "▶ Play the 30-second story" at the top.
 
 ## Tech
-Vanilla HTML/CSS/JavaScript, single page (`index.html` + `app.js`, ~1,610 lines, plus `test_app.js`).
+Vanilla HTML/CSS/JavaScript, single page (`index.html` + `app.js`, ~1,690 lines, plus `test_app.js`).
 Built during the Cosmo Hacks build window (Dec 19, 2026 – Jan 18, 2027).
 
 ## AI disclosure
@@ -181,7 +189,7 @@ Core JavaScript drafted with DeepSeek (deepseek-v4.1-flash via MegaSeek) over
 multiple iterations, then hardened by the author — queue/ETA simulation, demand model, buddy matching,
 pickup-state logic — then reviewed, patched (reserved-machine start flow,
 done-machine ETA edge case, demo-story consistency) and tested by the author
-(77 headless logic tests in `test_app.js` covering type-aware promotion,
+(82 headless logic tests in `test_app.js` covering type-aware promotion,
 FIFO order, either-need type balancing, reserved-machine start/release and
 queue-cut guards, direct-reserve one-slot/no-cut rules, invalid state
 transitions, expiry, auto-release, per-type ETA simulation, duplicate-entry
@@ -202,7 +210,7 @@ prototype-pollution-proof ledger names found by a 100,000-operation
 adversarial fuzz run, owner-action guards on pickup/finish/cancel,
 ledger-preserving reseed after 3 hours, running/done one-slot rules,
 debt-credit consumption, 100-event report honesty, scenario undo,
-done-machine ETA and name normalisation, plus a DOM smoke test of init/render/click flows).
+done-machine ETA, name normalisation, audit-log hash-chain tamper detection and ETA pessimistic bounds, plus a DOM smoke test of init/render/click flows).
 Page structure, copy and design by the author with AI assistance.
 
 ## Adversarial fairness trial

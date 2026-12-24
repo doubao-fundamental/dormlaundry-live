@@ -268,10 +268,43 @@ function ownsSlot(name,exceptId){
     &&['reserved','running','done'].includes(m.status)
     &&normName(m.user)===n);
 }
+/* Tamper-evident audit log: every event carries an FNV-1a hash of
+   (previous hash | time | message). Editing or deleting a recorded
+   event breaks every hash after it, so a dispute report can prove
+   its timeline was not quietly rewritten on this device. This is
+   tamper-EVIDENCE, not a signature: someone with the device could
+   recompute a whole chain, which the report says out loud. The
+   100-event cap keeps the last dropped hash as an anchor so the
+   surviving window still verifies. */
+function logHash(prev,t,msg){
+  let h=0x811c9dc5;const str=prev+'|'+t+'|'+msg;
+  for(let i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,0x01000193)>>>0;}
+  return h.toString(16).padStart(8,'0');
+}
+function chainLog(log,anchor){
+  let prev=anchor||'genesis';
+  return (Array.isArray(log)?log:[]).map(l=>{
+    if(l.h){prev=l.h;return l;}
+    const h=logHash(prev,l.t,l.msg);prev=h;return{...l,h};
+  });
+}
+function verifyLogChain(log,anchor){
+  const entries=Array.isArray(log)?log:[];
+  let prev=anchor||'genesis',legacy=0;
+  for(let i=0;i<entries.length;i++){
+    const l=entries[i];
+    if(!l||typeof l.msg!=='string')return{ok:false,checked:i,head:prev,brokenAt:i,legacy};
+    if(!l.h){legacy++;prev=logHash(prev,l.t,l.msg);continue;}
+    if(logHash(prev,l.t,l.msg)!==l.h)
+      return{ok:false,checked:i,head:prev,brokenAt:i,legacy};
+    prev=l.h;
+  }
+  return{ok:true,checked:entries.length,head:prev,brokenAt:null,legacy};
+}
 function seed(){
   const D=Date.now();
   const mk=(id,type,status,o={})=>({id,type,status,endsAt:null,doneAt:null,user:'',room:'',...o});
-  return{offset:0,loads:2,history:{},stats:defaultStats(),relayLog:[],
+  const s={offset:0,loads:2,history:{},stats:defaultStats(),relayLog:[],
     ledger:{
       zoe:{name:'Zoe',waits:[{t:D-2*24*60*MIN,min:42}],completions:[D-2*24*60*MIN+50*MIN],noShows:[],uses:[D-9*MIN],lastUsedAt:D-9*MIN},
       sam:{name:'Sam',waits:[{t:D-24*60*MIN,min:18}],completions:[D-24*60*MIN+40*MIN],noShows:[],uses:[D-24*60*MIN+20*MIN],lastUsedAt:D-24*60*MIN+20*MIN},
@@ -297,6 +330,8 @@ function seed(){
       mk('D3','dryer','done',{doneAt:D-7*MIN,user:'Zoe',room:'402',relayOk:true}),
       mk('D4','dryer','broken')
     ]};
+  s.log=chainLog(s.log);
+  return s;
 }
 /* ---------- Judge scenarios: one click per advice branch ---------- */
 // Three room states a judge can load instantly, each landing on a
@@ -387,15 +422,20 @@ function migrate(s){
   s.offset=Number.isFinite(s.offset)?Math.min(7*24*60*MIN,Math.max(0,s.offset)):0;
   s.loads=Number.isFinite(s.loads)?Math.max(0,Math.floor(s.loads)):0;
   s.history=(s.history&&typeof s.history==='object')?Object.fromEntries(
-    Object.entries(s.history).filter(([k,v])=>/^\d+-\d+$/.test(k)&&Number.isFinite(v)&&v>0)
-      .map(([k,v])=>[k,Math.floor(v)])):{};
-  s.log=Array.isArray(s.log)?s.log.filter(l=>l&&typeof l.msg==='string'&&Number.isFinite(l.t)).slice(-100):[];
+    Object.entries(s.history).filter(([k,v])=>/^[0-6]-(?:[0-9]|1[0-9]|2[0-3])$/.test(k)&&Number.isFinite(v)&&v>0)
+      .map(([k,v])=>[k,Math.min(10000,Math.floor(v))])):{};
+  s.logAnchor=/^[0-9a-f]{8}$/.test(s.logAnchor||'')?s.logAnchor:null;
+  s.log=chainLog((Array.isArray(s.log)?s.log:[])
+    .filter(l=>l&&typeof l.msg==='string'&&Number.isFinite(l.t))
+    .slice(-100)
+    .map(l=>({t:l.t,msg:l.msg,...(/^[0-9a-f]{8}$/.test(l.h||'')?{h:l.h}:{})})),
+    s.logAnchor);
   ensureStats(s);
   s.relayLog=(Array.isArray(s.relayLog)?s.relayLog:[])
     .filter(r=>r&&Number.isFinite(r.t)&&cleanName(r.owner)&&cleanName(r.by))
     .map(r=>({t:r.t,machine:String(r.machine||'').slice(0,8),owner:cleanName(r.owner),
       by:cleanName(r.by),photo:String(r.photo||'photo placeholder').slice(0,120)})).slice(-50);
-  for(const k in s.stats)if(!Number.isFinite(s.stats[k])||s.stats[k]<0)s.stats[k]=0;
+  for(const k in s.stats)s.stats[k]=Number.isFinite(s.stats[k])?Math.min(10000000,Math.max(0,s.stats[k])):0;
   const seenNames=new Set();
   s.waitlist=(Array.isArray(s.waitlist)?s.waitlist:[])
     .filter(w=>{if(!w||!cleanName(w.name))return false;
@@ -426,7 +466,7 @@ function migrate(s){
   const raw=Array.isArray(s.machines)&&s.machines.length?s.machines:seed().machines;
   const seenIds=new Set();
   s.machines=raw.filter(m=>{if(!m||!m.id)return false;
-    const k=String(m.id).slice(0,8);if(seenIds.has(k))return false;seenIds.add(k);return true;}).map(m=>{
+    const k=String(m.id).slice(0,8);if(seenIds.has(k))return false;seenIds.add(k);return true;}).slice(0,64).map(m=>{
     const out={doneAt:null,endsAt:null,user:'',room:'',...m};
     out.id=String(m.id).slice(0,8);
     out.type=m.type==='dryer'?'dryer':'washer';
@@ -496,7 +536,16 @@ function now(){return Date.now()+(state.offset||0);}
 function cycle(){return HAS_DOM?(parseInt($('cycle').value,10)||30):30;}
 function need(){if(!HAS_DOM)return 'either';const el=$('need');return el?el.value:'either';}
 function inputVal(id){return HAS_DOM?($(id).value||'').trim():'';}
-function addLog(msg){state.log.push({t:now(),msg});if(state.log.length>100)state.log.shift();}
+function addLog(msg){
+  const t=now();
+  const prev=(state.log.length&&state.log[state.log.length-1].h)
+    ||state.logAnchor||'genesis';
+  state.log.push({t,msg,h:logHash(prev,t,msg)});
+  if(state.log.length>100){
+    const dropped=state.log.shift();
+    if(dropped&&dropped.h)state.logAnchor=dropped.h;
+  }
+}
 function toast(msg){
   if(!HAS_DOM)return;
   const box=$('toasts');if(!box)return;
@@ -559,7 +608,7 @@ function promote(){
 }
 // Estimated wait, drafted with DeepSeek and reviewed: simulate the people
 // ahead consuming the earliest matching machines.
-function etaFor(index,list){
+function etaFor(index,list,mode){
   list=list||state.waitlist;
   const me=list[index];
   if(!me)return null;
@@ -572,10 +621,17 @@ function etaFor(index,list){
   const free={washer:[],dryer:[]};
   for(const m of state.machines){
     if(m.status==='broken')continue;
+    // Pessimistic mode answers 'what if pickups slip?': done loads
+    // sit to auto-release, reservations start at the last minute,
+    // running loads get a 5-min pickup grace.
     const at=m.status==='available'?t
-      :m.status==='done'?Math.min((m.doneAt??t)+15*MIN,t+3*MIN)
-      :m.status==='reserved'?t+(m.cycle||30)*MIN
-      :(m.endsAt??t);
+      :m.status==='done'?(mode==='pessimistic'
+          ?(m.doneAt??t)+15*MIN
+          :Math.min((m.doneAt??t)+15*MIN,t+3*MIN))
+      :m.status==='reserved'?(mode==='pessimistic'
+          ?Math.max(t,(m.endsAt??t))+(m.cycle||30)*MIN
+          :t+(m.cycle||30)*MIN)
+      :(m.endsAt??t)+(mode==='pessimistic'?5*MIN:0);
     free[m.type].push(at);
   }
   const mine=me.need==='either'?[...free.washer,...free.dryer]:free[me.need];
@@ -608,12 +664,23 @@ function etaFor(index,list){
     }
     if(type===null)continue;
     const k=free[type].indexOf(earliest);
-    free[type][k]=Math.max(earliest,t)+(p.cycle||30)*MIN;
+    free[type][k]=Math.max(earliest,t)+((p.cycle||30)+(mode==='pessimistic'?5:0))*MIN;
   }
   const after=me.need==='either'?[...free.washer,...free.dryer]:free[me.need];
   return Math.max(0,Math.ceil((Math.min(...after)-t)/MIN));
 }
 
+function etaRange(index,list){
+  const expected=etaFor(index,list);
+  if(expected===null)return null;
+  const pessimistic=etaFor(index,list,'pessimistic');
+  return{expected,pessimistic:Math.max(expected,pessimistic??expected)};
+}
+function etaRangeText(range){
+  if(!range)return etaText(null);
+  if(range.pessimistic<=range.expected+2)return etaText(range.expected);
+  return `⏳ est. wait ~${range.expected} min (up to ~${range.pessimistic} if pickups slip)`;
+}
 /* ---------- Peak-demand heatmap + best-time recommendation ---------- */
 // Deterministic seeded demand (evening peak, weekend-morning peak, weekday
 // midday dip), drafted with DeepSeek; real starts add on top via history.
@@ -814,7 +881,13 @@ function renderFairness(){
   setHTML(el,fairnessSummary(state.stats)
     .map(([k,v,hint])=>`<div class="stat"><span>${esc(k)}</span><b>${esc(v)}</b><small class="muted">${esc(hint||'')}</small></div>`).join(''));
   const verdict=$('fairnessVerdict');
-  if(verdict&&verdict.textContent!==fairnessVerdict(state.stats))verdict.textContent=fairnessVerdict(state.stats);
+  if(verdict){
+    const chain=verifyLogChain(state.log,state.logAnchor);
+    const txt=fairnessVerdict(state.stats)+(chain.ok
+      ?` Audit log hash-chain ✓ verified (${chain.checked} events, head ${chain.head}) — mid-chain edits would break it.`
+      :` ⚠ Audit log hash-chain BROKEN at event ${chain.brokenAt+1} — this timeline was edited.`);
+    if(verdict.textContent!==txt)verdict.textContent=txt;
+  }
   const rec=$('heatRecorded');
   if(rec)rec.textContent=Object.values(state.history).reduce((a,b)=>a+b,0);
   const tl=$('fairnessTimeline');
@@ -940,7 +1013,7 @@ function render(){
   }).join(''));
   setHTML($('waitlist'),s.waitlist.length
     ?s.waitlist.map((w,i)=>{
-        return `<li><span><b>#${i+1} ${esc(w.name)}</b> <small>${esc(w.room?'Room '+w.room+' · ':'')}${esc(w.need)} · ${w.cycle||30}m cycle · joined <span data-ago="${w.joinedAt||t}">${ago(t-(w.joinedAt||t))}</span>${w.buddyWith?' · 🤝 buddy: '+esc(w.buddyWith):''}${w.relayOk?' · 🤝 relay opt-in':''}${w.boostMin?' · ⚖️ +'+w.boostMin+'m debt credit':''}</small><br><small class="muted">${esc(queueWhy(s.waitlist,i))} · ${esc(etaText(etaFor(i)))}</small></span><button data-wait="${esc(w.name)}" aria-label="Cancel ${esc(w.name)}">Cancel</button></li>`;
+        return `<li><span><b>#${i+1} ${esc(w.name)}</b> <small>${esc(w.room?'Room '+w.room+' · ':'')}${esc(w.need)} · ${w.cycle||30}m cycle · joined <span data-ago="${w.joinedAt||t}">${ago(t-(w.joinedAt||t))}</span>${w.buddyWith?' · 🤝 buddy: '+esc(w.buddyWith):''}${w.relayOk?' · 🤝 relay opt-in':''}${w.boostMin?' · ⚖️ +'+w.boostMin+'m debt credit':''}</small><br><small class="muted">${esc(queueWhy(s.waitlist,i))} · ${esc(etaRangeText(etaRange(i)))}</small></span><button data-wait="${esc(w.name)}" aria-label="Cancel ${esc(w.name)}">Cancel</button></li>`;
       }).join('')
     :'<li class="empty">No one waiting — machines are all yours 🎉</li>');
   renderBuddies();
@@ -1344,7 +1417,8 @@ function trialReportHTML(R){
 // ever contains names/rooms typed on this page (initials work fine),
 // and it says so at the top, along with the honest caveat that machine
 // status here is self-reported on one device, not sensor truth.
-const mdEsc=v=>String(v??'').replace(/\\/g,'\\\\').replace(/\|/g,'\\|').replace(/\r?\n/g,' ');
+const mdEsc=v=>String(v??'').replace(/\\/g,'\\\\').replace(/\|/g,'\\|')
+  .replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/([\[\]`])/g,'\\$1').replace(/\r?\n/g,' ');
 const isoT=t=>Number.isFinite(t)?new Date(t).toISOString():'—';
 function reportFilename(nowMs){
   return 'dormlaundry-dispute-report-'+new Date(nowMs).toISOString().replace(/[:.]/g,'-')+'.md';
@@ -1359,7 +1433,11 @@ function buildDisputeReport(s,nowMs){
   lines.push('# DormLaundry Live — dispute replay report','');
   lines.push(`- Generated: ${isoT(nowMs)} (device clock${s.offset?`, demo clock +${Math.round(s.offset/MIN)} min ahead`:''})`);
   lines.push('- Privacy: this report only contains names/rooms typed on this page, generated locally in the browser. Nothing was uploaded. Share it only with your RA / hall staff, and check names before sending — initials are enough to identify a queue place.');
-  lines.push('- Caveat: machine status is self-reported on this one device, not sensor-verified. Timestamps are when actions were recorded on this page.','');
+  lines.push('- Caveat: machine status is self-reported on this one device, not sensor-verified. Timestamps are when actions were recorded on this page.');
+  const chain=verifyLogChain(s.log,s.logAnchor);
+  lines.push(chain.ok
+    ?'- Audit log integrity: hash-chain ✓ verified over '+chain.checked+' events (head `'+chain.head+'`). Editing or deleting a recorded event mid-chain would break the chain (truncating the newest entries would not be detected). This is tamper-evidence, not a signature — someone controlling this device could recompute a whole chain, so treat it as consistency proof, not identity proof.'
+    :'- ⚠ Audit log integrity: hash-chain BROKEN at event '+(chain.brokenAt+1)+' of '+(s.log||[]).length+' — this timeline was edited after recording. Treat entries from that point as unreliable.','');
   lines.push('## Room snapshot','');
   lines.push('| Machine | Type | Status | Who |','|---|---|---|---|');
   for(const m of s.machines||[])
@@ -1603,5 +1681,6 @@ if(typeof module!=='undefined'&&module.exports){
     runFairnessTrial,trialReportHTML,fairnessLedger,debtFor,priorityCredit,
     recordWait,recordCompletion,recordNoShow,recordUse,recordCreditSpent,buildDisputeReport,
     reportFilename,downloadDisputeReport,copyDisputeReport,relayState,relayCandidate,RELAY_AFTER_MIN,
+    etaRange,etaRangeText,logHash,chainLog,verifyLogChain,addLog,
     getState:()=>state,setState:s=>{state=migrate(s);}};
 }

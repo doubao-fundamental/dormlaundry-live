@@ -1261,4 +1261,65 @@ t('normName folds zero-width, full-width and double spaces', () => {
   assert.strictEqual(app.joinQueue('S\u200bam', '999', 30, 'dryer'), 'duplicate');
 });
 
+t('audit log hash-chain verifies and detects edits', () => {
+  const s = fresh();
+  assert.ok(app.verifyLogChain(s.log, s.logAnchor).ok);
+  app.addLog('test event one'); app.addLog('test event two');
+  const st = app.getState();
+  const v = app.verifyLogChain(st.log, st.logAnchor);
+  assert.ok(v.ok); assert.strictEqual(v.checked, st.log.length);
+  const tampered = st.log.map(l => ({ ...l }));
+  tampered[1].msg = 'rewritten history';
+  const bad = app.verifyLogChain(tampered, st.logAnchor);
+  assert.strictEqual(bad.ok, false); assert.strictEqual(bad.brokenAt, 1);
+  const deleted = st.log.filter((_, i) => i !== 1);
+  assert.strictEqual(app.verifyLogChain(deleted, st.logAnchor).ok, false);
+});
+
+t('hash-chain survives the 100-event cap via anchor', () => {
+  fresh();
+  for (let i = 0; i < 130; i++) app.addLog('event ' + i);
+  const st = app.getState();
+  assert.strictEqual(st.log.length, 100);
+  assert.ok(st.logAnchor);
+  assert.ok(app.verifyLogChain(st.log, st.logAnchor).ok);
+});
+
+t('migrate upgrades legacy log but preserves tamper evidence', () => {
+  const legacy = app.seed();
+  legacy.log = [{ t: 1, msg: 'old one' }, { t: 2, msg: 'old two' }];
+  const m = app.migrate(JSON.parse(JSON.stringify(legacy)));
+  assert.ok(m.log.every(l => /^[0-9a-f]{8}$/.test(l.h)));
+  assert.ok(app.verifyLogChain(m.log, m.logAnchor).ok);
+  m.log[0].msg = 'edited after the fact';
+  const m2 = app.migrate(JSON.parse(JSON.stringify(m)));
+  assert.strictEqual(app.verifyLogChain(m2.log, m2.logAnchor).ok, false);
+});
+
+t('dispute report carries hash-chain integrity line', () => {
+  const s = fresh();
+  const rep = app.buildDisputeReport(s, Date.now());
+  assert.ok(rep.includes('hash-chain ✓ verified'));
+  assert.ok(rep.includes('tamper-evidence, not a signature'));
+  const s2 = JSON.parse(JSON.stringify(s));
+  s2.log[0].msg = 'forged';
+  assert.ok(app.buildDisputeReport(s2, Date.now()).includes('hash-chain BROKEN'));
+});
+
+t('etaRange shows pessimistic bound when pickups slip', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.user = ''; });
+    const d = st.machines.find(m => m.id === 'D1');
+    d.status = 'done'; d.user = 'Mia'; d.doneAt = Date.now() - MIN;
+    st.waitlist = [{ name: 'A', room: '', cycle: 30, need: 'dryer', joinedAt: Date.now() }];
+  });
+  const r = app.etaRange(0);
+  assert.strictEqual(r.expected, 3);       // typical pickup
+  assert.strictEqual(r.pessimistic, 14);   // sits to 15-min auto-release
+  assert.ok(app.etaRangeText(r).includes('up to ~14 if pickups slip'));
+  assert.strictEqual(app.etaRangeText({ expected: 5, pessimistic: 6 }),
+    app.etaText(5));                       // tight range stays one number
+  assert.strictEqual(app.etaRangeText(null), 'no matching machine working');
+});
+
 console.log(`\n${passed} tests passed`);
