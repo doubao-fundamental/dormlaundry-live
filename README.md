@@ -171,7 +171,7 @@ machine feeding the same state machine) is the next step.
 
 ## Tests
 ```bash
-node test_app.js   # 82 headless logic tests, no DOM, no dependencies
+node test_app.js   # 93 headless logic tests, no DOM, no dependencies
 ```
 
 ## Run it
@@ -189,7 +189,7 @@ Core JavaScript drafted with DeepSeek (deepseek-v4.1-flash via MegaSeek) over
 multiple iterations, then hardened by the author — queue/ETA simulation, demand model, buddy matching,
 pickup-state logic — then reviewed, patched (reserved-machine start flow,
 done-machine ETA edge case, demo-story consistency) and tested by the author
-(82 headless logic tests in `test_app.js` covering type-aware promotion,
+(93 headless logic tests in `test_app.js` covering type-aware promotion,
 FIFO order, either-need type balancing, reserved-machine start/release and
 queue-cut guards, direct-reserve one-slot/no-cut rules, invalid state
 transitions, expiry, auto-release, per-type ETA simulation, duplicate-entry

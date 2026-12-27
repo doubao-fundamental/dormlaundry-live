@@ -1322,4 +1322,174 @@ t('etaRange shows pessimistic bound when pickups slip', () => {
   assert.strictEqual(app.etaRangeText(null), 'no matching machine working');
 });
 
+t('queued waiter cannot start an available machine of another type (one slot)', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.doneAt = null; m.user = ''; m.room = ''; });
+    st.machines.find(m => m.id === 'W1').status = 'available';
+    st.waitlist = [{ name: 'Cat', room: '1', cycle: 30, need: 'dryer', joinedAt: Date.now() - MIN }];
+  });
+  assert.strictEqual(app.act('start', 'W1', true, { name: 'Cat', room: '1' }), false);
+  const w1 = s.machines.find(m => m.id === 'W1');
+  assert.strictEqual(w1.status, 'available');
+  assert.ok(s.waitlist.some(w => w.name === 'Cat'));
+  // When a dryer frees, Cat gets that dryer; never a running washer plus a dryer.
+  s.machines.find(m => m.id === 'D1').status = 'available';
+  app.promote();
+  assert.strictEqual(s.machines.find(m => m.id === 'D1').user, 'Cat');
+  assert.ok(!s.waitlist.some(w => w.name === 'Cat'));
+  const owned = s.machines.filter(m => ['reserved', 'running', 'done'].includes(m.status) && app.normName(m.user) === 'cat');
+  assert.strictEqual(owned.length, 1);
+});
+
+t('migrate enforces one slot per person across machines from corrupt saves', () => {
+  const bad = app.seed();
+  bad.waitlist = [];
+  bad.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.doneAt = null; m.user = ''; m.room = ''; });
+  Object.assign(bad.machines.find(m => m.id === 'W1'), { status: 'running', endsAt: Date.now() + 10 * MIN, user: 'Ana', room: '1', cycle: 30 });
+  Object.assign(bad.machines.find(m => m.id === 'D1'), { status: 'reserved', endsAt: Date.now() + 5 * MIN, user: ' ana ', room: '9', cycle: 30 });
+  const m = app.migrate(bad);
+  const owned = m.machines.filter(x => ['reserved', 'running', 'done'].includes(x.status) && app.normName(x.user) === 'ana');
+  assert.strictEqual(owned.length, 1);
+  assert.strictEqual(owned[0].id, 'W1');
+  assert.strictEqual(m.machines.find(x => x.id === 'D1').status, 'available');
+  assert.strictEqual(m.machines.find(x => x.id === 'D1').user, '');
+});
+
+t('hash-chain detects edited events whose h field was stripped', () => {
+  fresh();
+  app.addLog('alpha event'); app.addLog('beta event'); app.addLog('gamma event');
+  const st = app.getState();
+  const a = JSON.parse(JSON.stringify(st));
+  a.log[a.log.length - 1].msg = 'edited last event';
+  delete a.log[a.log.length - 1].h;
+  assert.strictEqual(app.verifyLogChain(a.log, a.logAnchor).ok, false);
+  const am = app.migrate(a);
+  assert.strictEqual(app.verifyLogChain(am.log, am.logAnchor).ok, false);
+  const b = JSON.parse(JSON.stringify(st));
+  b.log[2].msg = 'edited mid event';
+  for (let i = 2; i < b.log.length; i++) delete b.log[i].h;
+  assert.strictEqual(app.verifyLogChain(b.log, b.logAnchor).ok, false);
+  const bm = app.migrate(b);
+  assert.strictEqual(app.verifyLogChain(bm.log, bm.logAnchor).ok, false);
+  // Legitimate 3h reseed still produces a verifiable chain.
+  const old = app.seed(); old.savedAt = Date.now() - 4 * 60 * MIN;
+  const rs = app.loadFrom(JSON.stringify(old), Date.now());
+  assert.ok(app.verifyLogChain(rs.log, rs.logAnchor).ok);
+});
+
+t('malformed save with non-primitive field cannot brick loadFrom', () => {
+  const bad = app.seed();
+  bad.machines[0].id = { toString: null };
+  bad.waitlist[0].name = { toString: null };
+  bad.logAnchor = { toString: null };
+  const raw = JSON.stringify(bad);
+  let s = null;
+  assert.doesNotThrow(() => { s = app.loadFrom(raw, Date.now()); });
+  assert.strictEqual(s.machines.length, 8);
+  assert.ok(app.verifyLogChain(s.log, s.logAnchor).ok);
+});
+
+t('expired reservation cannot be started or released before tick without expiry release', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.doneAt = null; m.user = ''; m.room = ''; });
+    Object.assign(st.machines.find(m => m.id === 'W3'), { status: 'reserved', user: 'Leo', room: '110', endsAt: Date.now() - MIN, cycle: 30 });
+    st.waitlist = [{ name: 'Ana', room: '1', cycle: 30, need: 'washer', joinedAt: Date.now() - 5 * MIN }];
+  });
+  assert.strictEqual(app.act('start', 'W3', true, { name: 'Leo', room: '110' }), false);
+  const w3 = s.machines.find(m => m.id === 'W3');
+  assert.strictEqual(s.stats.expiries, 1);
+  assert.strictEqual(app.debtFor('Leo').noShows, 1);
+  assert.strictEqual(w3.status, 'reserved');
+  assert.strictEqual(w3.user, 'Ana');
+  const s2 = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.doneAt = null; m.user = ''; m.room = ''; });
+    Object.assign(st.machines.find(m => m.id === 'D2'), { status: 'reserved', user: 'Noah', room: '2', endsAt: Date.now() - MIN, cycle: 30 });
+    st.waitlist = [];
+  });
+  assert.strictEqual(app.act('release', 'D2', { name: 'Noah' }), false);
+  assert.strictEqual(s2.stats.expiries, 1);
+  assert.strictEqual(app.debtFor('Noah').noShows, 1);
+  assert.strictEqual(s2.machines.find(m => m.id === 'D2').status, 'available');
+});
+
+t('ETA treats an already-expired reservation as free now, not a full cycle', () => {
+  const s = fresh(st => {
+    st.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.doneAt = null; m.user = ''; m.room = ''; });
+    Object.assign(st.machines.find(m => m.id === 'W1'), { status: 'reserved', user: 'Leo', room: '1', endsAt: Date.now() - MIN, cycle: 45 });
+    st.waitlist = [{ name: 'Ana', room: '1', cycle: 30, need: 'washer', joinedAt: Date.now() }];
+  });
+  assert.strictEqual(app.etaFor(0), 0);
+  const r = app.etaRange(0);
+  assert.strictEqual(r.expected, 0);
+  assert.strictEqual(r.pessimistic, 0);
+  assert.ok(app.nextFreeMin(s.machines) <= 1);
+});
+
+t('invisible bidi/format marks cannot bypass one-slot duplicate checks', () => {
+  fresh();
+  assert.strictEqual(app.normName(' S\u200eam '), 'sam');
+  assert.strictEqual(app.normName('A\u2066va'), 'ava');
+  assert.strictEqual(app.joinQueue('Sam\u200e', '9', 30, 'washer'), 'duplicate');
+  assert.strictEqual(app.joinQueue('Ava\u2066', '9', 30, 'dryer'), 'duplicate');
+});
+
+t('dispute report escapes lone CR line endings in fields', () => {
+  const s = fresh(st => {
+    const w3 = st.machines.find(m => m.id === 'W3');
+    w3.room = '12\r- forged';
+  });
+  const rep = app.buildDisputeReport(s, Date.now());
+  assert.strictEqual(rep.includes('\r'), false);
+});
+
+t('dispute report survives extreme finite timestamps without Invalid time value', () => {
+  const s = app.seed();
+  s.logAnchor = null;
+  s.log = [{ t: 1e300, msg: 'weird future event' }];
+  s.ledger.zoe.lastUsedAt = 1e300;
+  s.relayLog = [{ t: 1e300, machine: 'D3', owner: 'Zoe', by: 'Jo', photo: 'x' }];
+  app.setState(s);
+  const st = app.getState();
+  assert.ok(app.verifyLogChain(st.log, st.logAnchor).ok);
+  assert.doesNotThrow(() => app.buildDisputeReport(st, Date.now()));
+});
+
+t('migrate bounds corrupt future machine timers so room cannot wedge', () => {
+  const base = app.seed();
+  base.waitlist = [];
+  base.machines.forEach(m => { m.status = 'broken'; m.endsAt = null; m.doneAt = null; m.user = ''; m.room = ''; });
+  const T = Date.now();
+  Object.assign(base.machines.find(m => m.id === 'W1'), { status: 'running', endsAt: T + 1e15, user: 'Ava', room: '1', cycle: 30 });
+  Object.assign(base.machines.find(m => m.id === 'W3'), { status: 'reserved', endsAt: T + 1e15, user: 'Leo', room: '3', cycle: 30 });
+  Object.assign(base.machines.find(m => m.id === 'D1'), { status: 'done', doneAt: T + 1e15, user: 'Mia', room: '2' });
+  const m = app.migrate(base);
+  const w1 = m.machines.find(x => x.id === 'W1');
+  const w3 = m.machines.find(x => x.id === 'W3');
+  const d1 = m.machines.find(x => x.id === 'D1');
+  assert.ok(w1.endsAt <= T + 36 * MIN);
+  assert.ok(w3.endsAt <= T + 11 * MIN);
+  assert.ok(d1.doneAt <= T + 1000);
+  app.setState(m);
+  const st = app.getState();
+  st.offset = 2 * 60 * MIN;
+  app.tick();
+  assert.strictEqual(st.machines.find(x => x.id === 'W1').status, 'available');
+  assert.strictEqual(st.machines.find(x => x.id === 'W3').status, 'available');
+  assert.strictEqual(st.machines.find(x => x.id === 'D1').status, 'available');
+});
+
+t('loadFrom treats a future savedAt clock rollback as stale and reseeds room keeping ledger', () => {
+  const T = Date.now();
+  const old = app.seed();
+  old.savedAt = T + 24 * 60 * MIN;
+  old.waitlist = [{ name: 'Ghost', room: '1', cycle: 30, need: 'washer', joinedAt: T }];
+  old.ledger = { ana: { name: 'Ana', waits: [{ t: T - MIN, min: 5 }], completions: [], noShows: [], uses: [], spent: [], lastUsedAt: T - MIN } };
+  old.stats.cutsBlocked = 7;
+  const s = app.loadFrom(JSON.stringify(old), T);
+  assert.ok(!s.waitlist.some(w => w.name === 'Ghost'));
+  assert.ok(s.ledger.ana);
+  assert.strictEqual(s.stats.cutsBlocked, 7);
+  assert.ok(app.verifyLogChain(s.log, s.logAnchor).ok);
+});
+
 console.log(`\n${passed} tests passed`);

@@ -26,7 +26,7 @@ function etaText(eta){
 function nextFreeMin(machines){
   if(machines.some(m=>m.status==='available'))return 0;
   const times=machines.map(m=>m.status==='done'&&m.doneAt?Math.min(m.doneAt+15*MIN,now()+3*MIN)
-    :m.status==='reserved'?now()+(m.cycle||30)*MIN
+    :m.status==='reserved'?(m.endsAt&&m.endsAt<=now()?now():now()+(m.cycle||30)*MIN)
     :m.status==='running'&&m.endsAt?m.endsAt:Infinity).filter(Number.isFinite);
   if(!times.length)return null;
   return Math.max(1,Math.ceil((Math.min(...times)-now())/MIN));
@@ -251,7 +251,7 @@ async function requestNotify(){
 // one-slot / owner checks (honour-system identity, but not trivially
 // split by invisible characters).
 const normName=s=>String(s||'').normalize('NFKC')
-  .replace(/[\u200b\u200c\u200d\ufeff\u2060\u00ad]/g,'')
+  .replace(/[\p{Cf}\u034f\u180e\ufe00-\ufe0f]/gu,'')
   .trim().replace(/\s+/g,' ').toLowerCase();
 function duplicateInQueue(waitlist,name){
   const n=normName(name);
@@ -282,22 +282,31 @@ function logHash(prev,t,msg){
   return h.toString(16).padStart(8,'0');
 }
 function chainLog(log,anchor){
+  const entries=Array.isArray(log)?log:[];
+  // Only a wholly legacy log (no anchor, no hashes anywhere) is upgraded.
+  // If the log is already hash-chained, a missing h is a hole and must stay
+  // visible so verifyLogChain can flag it instead of silently re-sealing it.
+  const preserve=!!anchor||entries.some(l=>l&&l.h);
   let prev=anchor||'genesis';
-  return (Array.isArray(log)?log:[]).map(l=>{
+  return entries.map(l=>{
     if(l.h){prev=l.h;return l;}
+    if(preserve)return l;
     const h=logHash(prev,l.t,l.msg);prev=h;return{...l,h};
   });
 }
 function verifyLogChain(log,anchor){
   const entries=Array.isArray(log)?log:[];
-  let prev=anchor||'genesis',legacy=0;
+  let prev=anchor||'genesis',legacy=0,sawHash=!!anchor;
   for(let i=0;i<entries.length;i++){
     const l=entries[i];
     if(!l||typeof l.msg!=='string')return{ok:false,checked:i,head:prev,brokenAt:i,legacy};
-    if(!l.h){legacy++;prev=logHash(prev,l.t,l.msg);continue;}
+    if(!l.h){
+      if(sawHash)return{ok:false,checked:i,head:prev,brokenAt:i,legacy};
+      legacy++;prev=logHash(prev,l.t,l.msg);continue;
+    }
     if(logHash(prev,l.t,l.msg)!==l.h)
       return{ok:false,checked:i,head:prev,brokenAt:i,legacy};
-    prev=l.h;
+    prev=l.h;sawHash=true;
   }
   return{ok:true,checked:entries.length,head:prev,brokenAt:null,legacy};
 }
@@ -414,11 +423,16 @@ const STATUSES=['available','running','reserved','done','broken'];
 const NEEDS=['washer','dryer','either'];
 const clampCycle=c=>{const n=parseInt(c,10);return Number.isFinite(n)?Math.min(120,Math.max(5,n)):30;};
 const cleanName=v=>String(v||'').normalize('NFKC')
-  .replace(/[\u200b\u200c\u200d\ufeff\u2060\u00ad]/g,'')
+  .replace(/[\p{Cf}\u034f\u180e\ufe00-\ufe0f]/gu,'')
   .trim().replace(/\s+/g,' ').slice(0,24);
 const cleanRoom=v=>String(v||'').trim().slice(0,12);
 function migrate(s){
   if(!s||typeof s!=='object')s=seed();
+  const T=Date.now();
+  // Stored data is untrusted (hand-edited / corrupt localStorage): clamp
+  // finite-but-absurd timestamps into a sane recent window so debt cannot
+  // sit in the future forever and report dates stay valid.
+  const tsClamp=t=>Math.min(T,Math.max(T-30*24*60*MIN,t));
   s.offset=Number.isFinite(s.offset)?Math.min(7*24*60*MIN,Math.max(0,s.offset)):0;
   s.loads=Number.isFinite(s.loads)?Math.max(0,Math.floor(s.loads)):0;
   s.history=(s.history&&typeof s.history==='object')?Object.fromEntries(
@@ -433,7 +447,7 @@ function migrate(s){
   ensureStats(s);
   s.relayLog=(Array.isArray(s.relayLog)?s.relayLog:[])
     .filter(r=>r&&Number.isFinite(r.t)&&cleanName(r.owner)&&cleanName(r.by))
-    .map(r=>({t:r.t,machine:String(r.machine||'').slice(0,8),owner:cleanName(r.owner),
+    .map(r=>({t:tsClamp(r.t),machine:String(r.machine||'').slice(0,8),owner:cleanName(r.owner),
       by:cleanName(r.by),photo:String(r.photo||'photo placeholder').slice(0,120)})).slice(-50);
   for(const k in s.stats)s.stats[k]=Number.isFinite(s.stats[k])?Math.min(10000000,Math.max(0,s.stats[k])):0;
   const seenNames=new Set();
@@ -443,7 +457,7 @@ function migrate(s){
     .slice(0,200)
     .map(w=>({name:cleanName(w.name),room:cleanRoom(w.room),
       need:NEEDS.includes(w.need)?w.need:'either',
-      joinedAt:Number.isFinite(w.joinedAt)?w.joinedAt:Date.now(),
+      joinedAt:Number.isFinite(w.joinedAt)?Math.min(T,Math.max(T-WEEK_MS,w.joinedAt)):T,
       cycle:clampCycle(w.cycle),
       ...(Number.isFinite(w.boostMin)&&w.boostMin>0?{boostMin:Math.min(15,Math.floor(w.boostMin))}:{}),
       ...(cleanName(w.buddyWith)?{buddyWith:cleanName(w.buddyWith)}:{}),
@@ -453,14 +467,14 @@ function migrate(s){
   {
     for(const e of Object.values(rawLedger).slice(0,100)){
       if(!e||typeof e!=='object'||!cleanName(e.name))continue;
-      const ts=a=>(Array.isArray(a)?a:[]).filter(Number.isFinite).slice(-50);
+      const ts=a=>(Array.isArray(a)?a:[]).filter(Number.isFinite).map(tsClamp).slice(-50);
       s.ledger[normName(e.name)]={name:cleanName(e.name),
         waits:(Array.isArray(e.waits)?e.waits:[]).filter(w=>w&&Number.isFinite(w.t)&&Number.isFinite(w.min))
-          .map(w=>({t:w.t,min:Math.min(10080,Math.max(0,Math.round(w.min)))})).slice(-50),
+          .map(w=>({t:tsClamp(w.t),min:Math.min(10080,Math.max(0,Math.round(w.min)))})).slice(-50),
         spent:(Array.isArray(e.spent)?e.spent:[]).filter(w=>w&&Number.isFinite(w.t)&&Number.isFinite(w.min))
-          .map(w=>({t:w.t,min:Math.min(10080,Math.max(0,Math.round(w.min)))})).slice(-50),
+          .map(w=>({t:tsClamp(w.t),min:Math.min(10080,Math.max(0,Math.round(w.min)))})).slice(-50),
         completions:ts(e.completions),noShows:ts(e.noShows),uses:ts(e.uses),
-        lastUsedAt:Number.isFinite(e.lastUsedAt)?e.lastUsedAt:null};
+        lastUsedAt:Number.isFinite(e.lastUsedAt)?tsClamp(e.lastUsedAt):null};
     }
   }
   const raw=Array.isArray(s.machines)&&s.machines.length?s.machines:seed().machines;
@@ -486,11 +500,30 @@ function migrate(s){
     // every ETA a lie, so it falls back to available.
     if((out.status==='running'||out.status==='reserved')&&!out.endsAt){
       out.status='available';out.user='';out.room='';}
-    if(out.status==='done'&&!out.doneAt)out.doneAt=Date.now();
+    // Finite but absurd future timers would wedge a machine for millennia;
+    // bound them to the longest legitimate remaining span.
+    if(out.status==='running'&&out.endsAt>T+(out.cycle||120)*MIN+5*MIN)out.endsAt=T+(out.cycle||120)*MIN+5*MIN;
+    if(out.status==='reserved'&&out.endsAt>T+10*MIN)out.endsAt=T+10*MIN;
+    if(out.status==='done'&&!out.doneAt)out.doneAt=T;
+    if(out.status==='done'&&out.doneAt>T)out.doneAt=T;
+    if(out.brokenAt!==null&&out.brokenAt>T)out.brokenAt=T;
+    if(out.relay&&out.relay.offeredAt>T)out.relay.offeredAt=T;
     if(out.status==='available'){out.endsAt=null;out.doneAt=null;out.user='';out.room='';out.brokenAt=null;out.relayOk=false;out.relay=null;}
     return out;
   });
   if(!s.machines.length)s.machines=seed().machines;
+  // One slot per person is also an invariant across machines, not just
+  // between the queue and machines: a corrupt/legacy save must not let
+  // one name hold two reserved/running/done machines. Keep the first
+  // machine in list order and free the duplicate.
+  const seenOwners=new Set();
+  for(const m of s.machines){
+    if(!['reserved','running','done'].includes(m.status)||!m.user)continue;
+    const k=normName(m.user);
+    if(!seenOwners.has(k)){seenOwners.add(k);continue;}
+    m.status='available';m.endsAt=null;m.doneAt=null;m.user='';m.room='';
+    m.brokenAt=null;m.relayOk=false;m.relay=null;
+  }
   // One slot per person is an invariant, not just a join-time check:
   // a corrupt/legacy save must not resurrect someone who already owns
   // a reserved/running/done machine back into the queue for a second.
@@ -510,12 +543,24 @@ function loadFrom(raw,nowMs){
   let s=null;
   try{s=typeof raw==='string'?JSON.parse(raw):raw;}catch(e){}
   if(s&&Array.isArray(s.machines)){
-    if(!(s.savedAt&&nowMs-s.savedAt>3*60*MIN))return migrate(s);
-    const old=migrate(s), fresh=seed();
-    fresh.ledger=old.ledger;fresh.history=old.history;
-    fresh.stats=old.stats;fresh.loads=old.loads;fresh.relayLog=old.relayLog;
-    fresh.log.push({t:nowMs,msg:'Room reseeded after 3+ hours away — 7-day fairness ledger, history and counters kept'});
-    return migrate(fresh);
+    try{
+      const savedAt=Number.isFinite(s.savedAt)?s.savedAt:null;
+      // A save timestamp far in the future means the clock was rolled back
+      // (or the save is corrupt). Room timers would sit frozen for hours
+      // or days, so treat it like a stale save and reseed the room while
+      // keeping the 7-day ledger, history and counters.
+      const stale=savedAt!==null&&(nowMs-savedAt>3*60*MIN||savedAt-nowMs>5*MIN);
+      if(!stale)return migrate(s);
+      const old=migrate(s), fresh=seed();
+      fresh.ledger=old.ledger;fresh.history=old.history;
+      fresh.stats=old.stats;fresh.loads=old.loads;fresh.relayLog=old.relayLog;
+      fresh.log.push({t:nowMs,msg:'Room reseeded after 3+ hours away — 7-day fairness ledger, history and counters kept'});
+      const last=fresh.log[fresh.log.length-2];
+      const prev=last?last.h||fresh.logAnchor||'genesis':fresh.logAnchor||'genesis';
+      const msg=fresh.log[fresh.log.length-1].msg;
+      fresh.log[fresh.log.length-1].h=logHash(prev,nowMs,msg);
+      return migrate(fresh);
+    }catch(e){return seed();}
   }
   return seed();
 }
@@ -628,9 +673,9 @@ function etaFor(index,list,mode){
       :m.status==='done'?(mode==='pessimistic'
           ?(m.doneAt??t)+15*MIN
           :Math.min((m.doneAt??t)+15*MIN,t+3*MIN))
-      :m.status==='reserved'?(mode==='pessimistic'
+      :m.status==='reserved'?(m.endsAt&&m.endsAt<=t?t:(mode==='pessimistic'
           ?Math.max(t,(m.endsAt??t))+(m.cycle||30)*MIN
-          :t+(m.cycle||30)*MIN)
+          :t+(m.cycle||30)*MIN))
       :(m.endsAt??t)+(mode==='pessimistic'?5*MIN:0);
     free[m.type].push(at);
   }
@@ -1053,6 +1098,18 @@ function act(a,id,force,actor){
     toast(`${m.id} is ${m.status} now — that action no longer applies`);
     render();return false;
   }
+  // A reservation past its 10-minute window is expired even if tick()
+  // has not run yet (throttled background tab, direct logic call). Expire
+  // it first, with the same no-show record and queue release as tick(),
+  // so the old owner cannot still start/release it or dodge the no-show.
+  if((a==='start'||a==='release')&&m.status==='reserved'&&m.endsAt&&now()>=m.endsAt){
+    const who=m.user||'no-show';
+    ensureStats(state);state.stats.expiries++;recordNoShow(m.user);
+    addLog(`${m.id} reservation expired (${who}) — back to the queue`);
+    m.status='available';m.endsAt=null;m.user='';m.room='';m.relayOk=false;m.relay=null;
+    promote();save();render();
+    return false;
+  }
   if(a==='start'){
     if(m.status!=='available'&&m.status!=='reserved')return toast('Not available');
     const typedName=(actor?String(actor.name||''):inputVal('name')).trim();
@@ -1088,6 +1145,13 @@ function act(a,id,force,actor){
         promote(); // hand it to the person who was actually waiting
         save();render();
         toast(`${head.name} is first in line for that — join the waitlist, no cutting 🙂`);
+        return false;
+      }
+      if(!head&&typedName&&duplicateInQueue(state.waitlist,typedName)){
+        ensureStats(state);state.stats.cutsBlocked++;
+        addLog(`${typedName} tried to start ${m.id} while already in the queue for another machine type — blocked (one slot per person)`);
+        save();render();
+        toast('You already have a slot (queued, reserved, running or awaiting pickup) — one per person 🙂');
         return false;
       }
       if(head){recordWait(head.name,(now()-(head.joinedAt||now()))/MIN);
@@ -1418,8 +1482,8 @@ function trialReportHTML(R){
 // and it says so at the top, along with the honest caveat that machine
 // status here is self-reported on one device, not sensor truth.
 const mdEsc=v=>String(v??'').replace(/\\/g,'\\\\').replace(/\|/g,'\\|')
-  .replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/([\[\]`])/g,'\\$1').replace(/\r?\n/g,' ');
-const isoT=t=>Number.isFinite(t)?new Date(t).toISOString():'—';
+  .replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/([\[\]`])/g,'\\$1').replace(/[\r\n\u2028\u2029]/g,' ');
+const isoT=t=>Number.isFinite(t)&&Math.abs(t)<=8640000000000000?new Date(t).toISOString():'—';
 function reportFilename(nowMs){
   return 'dormlaundry-dispute-report-'+new Date(nowMs).toISOString().replace(/[:.]/g,'-')+'.md';
 }
